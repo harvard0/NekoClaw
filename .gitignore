@@ -1,0 +1,11 @@
+.env
+.nekoclaw/
+.pytest_cache/
+__pycache__/
+*.pyc
+.agent-sync/
+.agent-sync-store/
+.agents/
+
+docs/
+logs/
