@@ -29,6 +29,7 @@ from langgraph.graph import add_messages
 
 from nekoclaw.core.checkpoint import CheckpointManager, load_resume_inputs, normalize_checkpoint_mode
 from nekoclaw.core.paths import default_workspace
+from nekoclaw.skills.registry import SkillRegistry
 from nekoclaw.core.session import (
     append_assistant_turn,
     append_user_turn,
@@ -77,6 +78,11 @@ def create_runtime(
     # 工作目录选择优先级：显式指定 > 恢复路径 > 默认目录
     selected = workspace or resume_from or default_workspace()
     selected.mkdir(parents=True, exist_ok=True)
+
+    # 初始化 Skill 注册表，从 .agents/skills/ 目录加载扩展 Skill
+    skill_registry = SkillRegistry()
+    skill_registry.load()
+
     return RuntimeState(
         workspace=selected,
         approval_mode=approval_mode,
@@ -88,6 +94,7 @@ def create_runtime(
         checkpoint_mode=normalize_checkpoint_mode(os.getenv("CHECKPOINT_MODE") or checkpoint_mode),
         resume_from=resume_from,
         trace_mode=normalize_trace_mode(trace_mode or os.getenv("TRACE_MODE", "on")),
+        skill_registry=skill_registry,
     )
 
 

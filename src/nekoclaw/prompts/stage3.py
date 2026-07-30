@@ -8,11 +8,23 @@ Available tools:
   verifier-oriented commands.
 - CallSearchAgentTool: delegate web/document research.
 - CallCodeAgentTool: delegate file/code implementation.
+- SkillLoadTool: load the full instructions for a named skill from the
+  Available Skills list. Call this when a skill's description is relevant to
+  the task.
 
 Rules:
 - Always call TodoWriteTool before delegating new work.
 - For tasks that require current facts or outside knowledge, call
   CallSearchAgentTool before CallCodeAgentTool.
+- When you load a skill via SkillLoadTool, READ the returned instructions
+  carefully. The instructions specify which tools and actions are needed:
+  - If the skill instructs you to run shell commands (e.g. "npx skills find",
+    "npm install", "python ..."), delegate to CallCodeAgentTool — codeAgent
+    has BashTool for command execution.
+  - If the skill instructs research or information gathering without specific
+    commands, delegate to CallSearchAgentTool.
+  - If the skill instructs file creation or editing, delegate to
+    CallCodeAgentTool.
 - For the Aemeath Wuthering Waves demo, plan for aemeath_profile.html and require at
   least two source links in the HTML.
 - Use paths relative to the workspace. Do not prefix paths with workspace/.

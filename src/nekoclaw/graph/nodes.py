@@ -32,6 +32,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 from nekoclaw.agents.code_agent import run_code_agent
 from nekoclaw.agents.search_agent import run_search_agent
+from nekoclaw.skills.injector import inject_skill_catalog_into_prompt
 from nekoclaw.graph.memory import (
     build_layered_memory,
     format_layered_memory_for_prompt,
@@ -284,8 +285,12 @@ def planner_node(state: NekoGraphState) -> dict[str, Any]:
     # 创建带工具的 LLM 模型
     model = create_model()
     planner = model.bind_tools(_build_planner_tools(working_state, writer))
+
+    # 注入匹配的 Skill 指令到系统提示词
+    planner_prompt = _inject_skills(working_state, PLANNER_PROMPT)
+
     messages: list[Any] = [
-        SystemMessage(content=PLANNER_PROMPT),
+        SystemMessage(content=planner_prompt),
         HumanMessage(content=_planner_input(working_state, memory)),
     ]
     produced_messages: list[Any] = []
@@ -798,6 +803,7 @@ def _build_planner_tools(state: NekoGraphState, writer) -> list[StructuredTool]:
         - TodoWriteTool: 更新计划状态
         - CallSearchAgentTool: 调用搜索智能体
         - CallCodeAgentTool: 调用代码智能体
+        - SkillLoadTool: 加载指定 Skill 的完整指令
     """
     return [
         StructuredTool.from_function(
@@ -820,6 +826,7 @@ def _build_planner_tools(state: NekoGraphState, writer) -> list[StructuredTool]:
             func=lambda instruction: _call_code_agent_tool(state, writer, instruction),
             description="Delegate implementation work to codeAgent. Args: instruction.",
         ),
+        _build_skill_load_tool(state),
     ]
 
 
@@ -1581,6 +1588,73 @@ def _is_aemeath_task(task: str) -> bool:
     """
     lowered = task.lower()
     return "爱弥斯" in task or "aemeath" in lowered or "wuthering waves" in lowered or "鸣潮" in task
+
+
+def _build_skill_load_tool(state: NekoGraphState) -> StructuredTool:
+    """构建 Skill 加载工具。
+
+    创建一个工具，让 LLM 能够按名称加载指定 Skill 的完整指令内容。
+    当 LLM 在 Skill 目录中发现与任务相关的 Skill 时，调用此工具获取完整内容。
+
+    Args:
+        state: 当前图状态，包含 runtime（含 skill_registry）。
+
+    Returns:
+        SkillLoadTool 实例。
+    """
+    def _load_skill(name: str) -> dict[str, Any]:
+        runtime = state.get("runtime")
+        if runtime is None:
+            return {"ok": False, "error": "no runtime available"}
+        registry = getattr(runtime, "skill_registry", None)
+        if registry is None:
+            return {"ok": False, "error": "no skill registry available"}
+        skill = registry.get(name)
+        if skill is None:
+            available = [s.name for s in registry.all()]
+            return {"ok": False, "error": f"skill '{name}' not found", "available": available}
+        return {
+            "ok": True,
+            "name": skill.name,
+            "description": skill.description,
+            "content": skill.content,
+        }
+
+    return StructuredTool.from_function(
+        name="SkillLoadTool",
+        func=_load_skill,
+        description=(
+            "Load the full instructions for a named skill. "
+            "Args: name (the skill name from the Available Skills list). "
+            "Returns the skill's complete instruction content."
+        ),
+    )
+
+
+def _inject_skills(state: NekoGraphState, base_prompt: str) -> str:
+    """将 Skill 目录注入到系统提示词中。
+
+    将所有已加载 Skill 的名称和描述列表注入到基础提示词末尾，
+    让 LLM 通过语义理解自行判断哪些 Skill 与当前任务相关。
+    这是 Claude Code 风格的 Skill 注入策略。
+
+    Args:
+        state: 当前图状态，包含 runtime（含 skill_registry）。
+        base_prompt: 基础系统提示词。
+
+    Returns:
+        注入 Skill 目录后的提示词。无 Skill 时返回原始提示词。
+    """
+    runtime = state.get("runtime")
+    if runtime is None:
+        return base_prompt
+    registry = getattr(runtime, "skill_registry", None)
+    if registry is None:
+        return base_prompt
+    all_skills = registry.all()
+    if not all_skills:
+        return base_prompt
+    return inject_skill_catalog_into_prompt(base_prompt, all_skills)
 
 
 def _get_writer():
