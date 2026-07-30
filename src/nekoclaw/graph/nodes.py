@@ -729,7 +729,11 @@ def final_node(state: NekoGraphState) -> dict[str, Any]:
             f"latest {latest.get('before_tokens')} -> {latest.get('after_tokens')} tokens; "
             f"removed {latest.get('removed_messages')} message(s)"
         )
-    # 构建最终报告
+    # 代码智能体摘要（核心工作结果）
+    code_summary = state.get("code_agent_summary") or state.get("last_actor_summary", "")
+    # 精简结果摘要：状态 + 核心结果，用于 TUI 状态栏和紧凑展示
+    result_summary = f"[{status}] {code_summary}" if code_summary else f"[{status}] Workflow completed."
+    # 构建完整报告
     final_answer = (
         f"LangGraph MultiAgent workflow finished: {status}\n\n"
         f"Plan: {state.get('plan_summary', '')}\n\n"
@@ -738,9 +742,9 @@ def final_node(state: NekoGraphState) -> dict[str, Any]:
         f"Verifier:\n{state.get('verifier_summary', '')}\n\n"
         f"Checks:\n{checks or '(none)'}\n\n"
         f"Context compression:\n{compression_text}\n\n"
-        f"CodeAgent summary:\n{state.get('code_agent_summary') or state.get('last_actor_summary', '')}"
+        f"CodeAgent summary:\n{code_summary}"
     )
-    return {"final_answer": final_answer}
+    return {"final_answer": final_answer, "result_summary": result_summary}
 
 
 def get_context_token_limit() -> int:

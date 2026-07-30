@@ -258,6 +258,39 @@ class NekoClawTuiApp(App[None]):
         color: #b7b0a8;
         padding: 0 1 1 1;
     }
+
+    .event-card-inner {
+        height: auto;
+        min-height: 1;
+        margin: 0 0 0 1;
+        padding: 0 0 0 1;
+        border-left: solid #3f474b;
+    }
+
+    .event-card-inner .event-summary {
+        height: auto;
+        min-height: 1;
+    }
+
+    .event-card-inner .detail {
+        height: auto;
+        max-height: 10;
+        color: #b7b0a8;
+        padding: 0 1 1 1;
+    }
+
+    .event-card-sub {
+        height: auto;
+        min-height: 1;
+        margin: 0 0 0 0;
+        padding: 0 0 0 1;
+        border-left: solid #4a8f86;
+    }
+
+    .event-card-sub .event-summary {
+        height: auto;
+        min-height: 1;
+    }
     """
 
     # 键绑定配置
@@ -315,6 +348,9 @@ class NekoClawTuiApp(App[None]):
         self.sidebar_text = ""
         self.todos: list[dict[str, Any]] = []
         self._state_lock = Lock()
+        # 流式阶段追踪：按 node 分组缓冲，阶段结束时创建 2 级嵌套卡片
+        self._phase_buffer: list[EventSummary] = []  # 当前阶段的事件缓冲
+        self._last_final_answer: str = ""
 
     def compose(self) -> ComposeResult:
         """构建 UI 布局。
@@ -398,16 +434,23 @@ class NekoClawTuiApp(App[None]):
     def on_run_finished_message(self, message: RunFinishedMessage) -> None:
         """处理运行完成消息。
 
-        当任务执行完成时，更新 UI 状态并重新启用输入框。
+        当任务执行完成时，刷写剩余缓冲，显示结果摘要并重新启用输入框。
 
         Args:
             message: 运行完成消息
         """
+        self._flush_phase()
         self.running = False
         self.resume = None
         self.query_one("#task-input", Input).disabled = False
         self.query_one("#task-input", Input).focus()
-        self.query_one("#status", Static).update(f"{message.status}; ready for next task")
+        # 显示结果摘要而非仅状态
+        status = message.status
+        if self._last_final_answer:
+            result_line = self._last_final_answer.split("\n")[0]
+            self.query_one("#status", Static).update(f"{status} · {shorten(result_line, 100)}; ready")
+        else:
+            self.query_one("#status", Static).update(f"{status}; ready for next task")
         self._refresh_sidebar()
 
     def on_approval_requested_message(self, message: ApprovalRequestedMessage) -> None:
@@ -534,18 +577,35 @@ class NekoClawTuiApp(App[None]):
         return resolve
 
     def _handle_event(self, event: dict[str, Any]) -> None:
-        """处理事件并更新 UI。
+        """处理事件并更新 UI（流式阶段追踪）。
+
+        事件缓冲到当前阶段，阶段切换时创建 2 级嵌套卡片。
+        重要事件（verifier、final、chat）单独展示。
 
         Args:
             event: 事件字典
         """
         self._update_state_from_event(event)
-        # 如果事件需要隐藏，只更新侧边栏
         if self._should_hide_event(event):
             self._refresh_sidebar()
             return
         summary = summarize_event(event)
-        self._write_summary(summary)
+        event_cat = self._event_category(summary)
+        # 重要事件：刷写当前阶段缓冲，单独展示
+        if summary.category in self._FLUSH_CATEGORIES or event_cat in ("success", "error"):
+            self._flush_phase()
+            self._write_summary(summary)
+        else:
+            # 检测阶段边界（graph_event node 变化时刷写旧阶段）
+            payload = event.get("event")
+            is_phase_start = (
+                event.get("type") == "graph_event"
+                and isinstance(payload, dict)
+                and any(node in self._PHASE_NODES for node in payload)
+            )
+            if is_phase_start and self._phase_buffer:
+                self._flush_phase()
+            self._phase_buffer.append(summary)
         self._refresh_sidebar()
 
     def _update_state_from_event(self, event: dict[str, Any]) -> None:
@@ -592,6 +652,11 @@ class NekoClawTuiApp(App[None]):
                     self.failed_tool_count += 1
                 if result.get("requires_approval"):
                     self.approval_count += 1
+        # 捕获最终结果摘要
+        if "result_summary" in payload:
+            self._last_final_answer = str(payload["result_summary"])
+        elif "final_answer" in payload and not self._last_final_answer:
+            self._last_final_answer = str(payload["final_answer"])
         # 更新检查点路径
         if payload.get("type") == "checkpoint_saved":
             self.latest_checkpoint = str(payload.get("path", ""))
@@ -715,6 +780,73 @@ class NekoClawTuiApp(App[None]):
             return f"{count_text}\n{shorten(current.get('content', current.get('description', '')), 120)}"
         return count_text
 
+    # 需要单独展示的事件分类（不进阶段缓冲）
+    _FLUSH_CATEGORIES: set[str] = {"verifier", "final", "chat", "user"}
+    # 触发新阶段开始的 graph_event 节点
+    _PHASE_NODES: set[str] = {"planner", "actor", "codeAgent"}
+
+    def _flush_phase(self) -> None:
+        """将当前阶段缓冲刷写为 2 级嵌套卡片组。
+
+        结构：
+          ▶ Neko Working... · N events          ← 外层折叠
+            ▶ Planner · M events                ← 按 node 前缀分组
+              ▶ planner · SkillLoadTool         ← 事件卡片
+              ▶ planner · TodoWriteTool
+            ▶ SearchAgent · K events
+              ▶ searchAgent · WebSearchTool
+        """
+        if not self._phase_buffer:
+            return
+        buf = self._phase_buffer
+        self._phase_buffer = []
+        events = self.query_one("#events", VerticalScroll)
+        # 按 node 前缀分组（"planner · bash" → "planner"）
+        groups: dict[str, list[EventSummary]] = {}
+        for s in buf:
+            key = s.title.split(" · ")[0] if " · " in s.title else "_general"
+            groups.setdefault(key, []).append(s)
+        # 构建各 node 子组卡片
+        sub_cards: list[Collapsible] = []
+        for group_name, group_items in groups.items():
+            event_cards: list[Collapsible] = []
+            for s in group_items:
+                cat = self._event_category(s)
+                inner_title = f"{self._category_marker(cat)} {s.title}"
+                inner_compact = self._compact_body(s)
+                inner_detail = s.body or ""
+                if len(inner_detail) > 1600:
+                    inner_detail = inner_detail[:1597] + "..."
+                event_cards.append(
+                    Collapsible(
+                        Static(Text(inner_compact or " ", style=self._category_style(cat)), classes="event-summary"),
+                        Static(self._detail_renderable(inner_detail), classes="detail"),
+                        title=inner_title,
+                        collapsed=True,
+                        classes="event-card-inner",
+                    )
+                )
+            sub_cards.append(
+                Collapsible(
+                    Static(Text(f"{len(group_items)} events", style="#9aa4a6"), classes="event-summary"),
+                    *event_cards,
+                    title=f"{self._category_marker('running')} {group_name} · {len(group_items)} events",
+                    collapsed=True,
+                    classes="event-card-sub",
+                )
+            )
+        # 外层阶段组卡片（所有子组件通过构造函数传入）
+        total = len(buf)
+        outer = Collapsible(
+            Static(Text(f"{len(sub_cards)} groups, {total} events", style="#9aa4a6"), classes="event-summary"),
+            *sub_cards,
+            title=f"{self._category_marker('running')} Neko Working... · {total} events",
+            collapsed=True,
+            classes=f"event-card {self._category_class('running')}",
+        )
+        events.mount(outer)
+        events.scroll_end(animate=False)
+
     def _mount_event_card(
         self,
         title: str,
@@ -818,9 +950,9 @@ class NekoClawTuiApp(App[None]):
             status = self._line_value(body, "status")
             tools = self._line_value(body, "tools")
             return " · ".join(part for part in [f"status {status}" if status else "", f"tools {tools}" if tools else ""] if part)
-        # 最终事件：显示首行内容
+        # 最终事件：显示完整结果摘要
         if summary.category == "final":
-            return shorten(body.splitlines()[0] if body.splitlines() else body, 220)
+            return shorten(body, 600)
         # 验证器事件：显示首行内容
         if summary.category == "verifier":
             return shorten(body.splitlines()[0] if body.splitlines() else body, 180)
@@ -872,7 +1004,7 @@ class NekoClawTuiApp(App[None]):
             return True
         payload = event.get("event")
         if event.get("type") == "graph_event" and isinstance(payload, dict):
-            hidden_nodes = {"intent_router", "chat_responder"}
+            hidden_nodes = {"intent_router", "chat_responder", "context_monitor", "context_compressor"}
             return all(node in hidden_nodes for node in payload)
         if event.get("type") == "custom_event" and isinstance(payload, dict):
             return payload.get("type") in {"session_started", "session_turn_started", "memory_snapshot"}

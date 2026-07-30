@@ -321,9 +321,12 @@ def summarize_graph_event(payload: dict[str, Any]) -> EventSummary:
     # verifier 节点：显示验证结果
     if node == "verifier":
         return EventSummary("Verifier", _format_verifier(update), "verifier", "green" if update.get("passed") else "red")
-    # final 节点：显示最终结果
+    # final 节点：显示最终结果（优先使用精简的 result_summary）
     if node == "final":
-        return EventSummary("Final", shorten(update.get("final_answer", update), 1200), "final", "green")
+        result = update.get("result_summary", "")
+        full = update.get("final_answer", update)
+        body = result or shorten(full, 1200)
+        return EventSummary("Final", body, "final", "green")
     # 上下文监控节点：委托给自定义事件处理
     if node == "context_monitor":
         return summarize_custom_event({"type": "context_monitor", **update})
