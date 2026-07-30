@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/logo.jpg" alt="NekoClaw Logo" width="460" />
+  <img src="./assets/neko.jpg" alt="NekoClaw Logo" width="460" />
 </p>
 
 <h1 align="center">NekoClaw</h1>
@@ -18,7 +18,7 @@
 
 ## NekoClaw 是什么
 
-NekoClaw 是一个 **CodeAgent 系统**，基于 LangGraph 构建，通过结构化的多 Agent 协作完成编程任务。它集成了任务规划、资料检索、代码生成、自动验证和上下文压缩等能力，支持持久化的多轮会话、断点恢复和链路观测，旨在构建能自主执行复杂编码任务的 Agent 系统。
+NekoClaw 是一个 **CodeAgent 系统**，基于 LangGraph 构建，通过结构化的多 Agent 协作完成编程任务。它集成了任务规划、资料检索、代码生成、自动验证和上下文压缩等能力，支持从外部配置文件动态加载 Skill（技能）扩展 Agent 能力，支持持久化的多轮会话、断点恢复和链路观测，旨在构建能自主执行复杂编码任务的 Agent 系统。
 
 ## 快速开始
 
@@ -70,9 +70,9 @@ uv run nekoclaw tui "帮我创建一个简易的贪吃蛇游戏代码，并执�
 一次完整任务的链路：
 
 ```text
-CLI 创建 workspace
+CLI 创建 workspace + 加载 Skill（.agents/skills/）
   → LangGraph 节点推进任务
-  → planner 制定 TODO 和分派子 Agent
+  → planner 制定 TODO、加载 Skill 指令、分派子 Agent
   → searchAgent 查资料
   → codeAgent 写文件和跑命令
   → context_monitor 监控 token
@@ -100,8 +100,9 @@ flowchart TD
     subgraph plan [" "]
         direction TB
         Planner --> Todo["TODO.md<br/>计划 / todo / 验收标准 / 验证命令"]
+        Planner --> Skill["SkillLoadTool<br/>.agents/skills/"]
         Planner --> Search["searchAgent<br/>WebSearchTool"]
-        Planner --> Code["codeAgent<br/>文件工具 + BashTool + Notepad"]
+        Planner --> Code["codeAgent<br/>文件工具 + BashTool + Notepad + Skill"]
     end
 
     Search --> Sources["research_notes / sources"]
@@ -208,9 +209,9 @@ sequenceDiagram
 | 节点 / Agent | 使用工具 | 职责 |
 |---|---|---|
 | `intent_router` | 无 | 区分寒暄和任务，决定走轻量回复还是完整工作流 |
-| `planner` | `TodoWriteTool` / `CallSearchAgentTool` / `CallCodeAgentTool` | 制定计划，通过 toolcall 分派专家 Agent |
+| `planner` | `TodoWriteTool` / `CallSearchAgentTool` / `CallCodeAgentTool` / `SkillLoadTool` | 制定计划，加载 Skill 指令，通过 toolcall 分派专家 Agent |
 | `searchAgent` | `WebSearchTool` | Tavily 搜索资料，返回研究摘要和 sources |
-| `codeAgent` | `FileReadTool` / `FileWriteTool` / `FileEditTool` / `GrepTool` / `BashTool` / `TodoUpdateTool` / `NotepadAppendTool` | 写文件、运行检查、更新 todo、写长期笔记 |
+| `codeAgent` | `FileReadTool` / `FileWriteTool` / `FileEditTool` / `GrepTool` / `BashTool` / `TodoUpdateTool` / `NotepadAppendTool` / `SkillLoadTool` | 写文件、运行检查、更新 todo、写长期笔记、加载 Skill 指令 |
 | `context_monitor` | 无 | 估算当前上下文 token，决定是否触发压缩 |
 | `context_compressor` | 模型压缩 prompt / 分层记忆 | 删除旧 messages，生成可恢复的压缩上下文 |
 | `verifier` | `FileReadTool` / `GrepTool` / `BashTool` / `WebSearchTool` | 模型验收节点，只读检查，不修改文件 |
@@ -232,6 +233,59 @@ sequenceDiagram
 | `FileEditTool` | 对已有文件做局部替换 | 基于 `old_text` / `new_text`，要求唯一匹配 |
 | `GrepTool` | 搜索 workspace 内文本内容 | 用结构化方式定位内容 |
 | `BashTool` | 执行开发命令 | fresh shell、超时、长输出落盘、后台任务、安全拦截 |
+| `SkillLoadTool` | 加载 Skill 完整指令 | planner / codeAgent 按名称从 SkillRegistry 获取 Skill 内容 |
+
+## Skill 系统
+
+NekoClaw 支持从外部 markdown 文件动态加载 Skill（技能）。Skill 是**领域知识和行为指令**，通过 prompt 注入的方式让 Agent 遵循特定领域的工作流程。
+
+### Skill 文件格式
+
+每个 Skill 是 `.agents/skills/<skill-name>/SKILL.md` 文件，使用 YAML frontmatter + markdown 正文：
+
+```markdown
+---
+name: frontend-design
+description: Guidance for distinctive, intentional visual design when building UI.
+---
+
+# Frontend Design
+
+Approach this as the design lead at a small studio...
+```
+
+### 工作流程
+
+```text
+启动时: create_runtime() → SkillRegistry.load() 扫描 .agents/skills/
+          ↓
+注入时: 所有 Skill 的 name + description 作为目录注入 planner / codeAgent 的系统提示词
+          ↓
+        "## Available Skills
+         - **frontend-design**: Guidance for visual design when building UI
+         - **find-skills**: Helps users discover and install agent skills"
+          ↓
+LLM 语义判断哪些 Skill 与当前任务相关 → 调用 SkillLoadTool(name) 获取完整内容
+          ↓
+LLM 遵循 Skill 指令执行任务（如需执行命令 → 委派 codeAgent 的 BashTool）
+```
+
+### 核心组件
+
+| 组件 | 文件 | 职责 |
+|---|---|---|
+| `SkillDef` | `skills/loader.py` | Skill 定义数据类（name / description / content / metadata） |
+| `SkillRegistry` | `skills/registry.py` | 加载、查询已注册的 Skill（load / get / all） |
+| `SkillLoadTool` | `graph/nodes.py` | planner 和 codeAgent 可调用的工具，按名称加载 Skill 完整指令 |
+| `inject_skill_catalog_into_prompt` | `skills/injector.py` | 将 Skill 目录注入系统提示词 |
+
+### Skill 路由规则
+
+planner 加载 Skill 后，根据指令内容决定委派方向：
+
+- Skill 指令包含 shell 命令（如 `npx skills find`、`npm install`）→ 委派 `CallCodeAgentTool`（BashTool 执行）
+- Skill 指令为信息收集 → 委派 `CallSearchAgentTool`
+- Skill 指令为文件创建/编辑 → 委派 `CallCodeAgentTool`
 
 ## Context Engineering
 
@@ -401,8 +455,8 @@ uv run nekoclaw --workspace .nekoclaw/workspaces/demo "帮我查阅鸣潮爱弥�
 
 典型链路：
 
-1. CLI 创建 workspace 和 `RuntimeState`
-2. `planner` 生成计划：搜索资料、创建 HTML、加入来源链接、运行检查
+1. CLI 创建 workspace 和 `RuntimeState`，加载 `.agents/skills/` 下的 Skill 定义
+2. `planner` 生成计划：搜索资料、创建 HTML、加入来源链接、运行检查；如有相关 Skill，通过 `SkillLoadTool` 加载指令
 3. `planner` 通过 `CallSearchAgentTool` 把研究任务交给 `searchAgent`
 4. `searchAgent` 调用 `WebSearchTool`，从 Tavily 返回摘要和来源链接
 5. `planner` 收到 research notes 和 sources 后，通过 `CallCodeAgentTool` 把实现任务交给 `codeAgent`
@@ -650,6 +704,10 @@ Trace 默认裁剪长 payload，避免把大段 tool output 或 graph state 全�
 
 ```text
 NekoClaw/
+├─ .agents/
+│  └─ skills/
+│     ├─ find-skills/SKILL.md      # 发现和安装 Skill 的指南
+│     └─ frontend-design/SKILL.md  # 前端视觉设计指南
 ├─ src/nekoclaw/
 │  ├─ agents/
 │  │  ├─ search_agent.py     # searchAgent：Tavily 研究专家
@@ -678,6 +736,11 @@ NekoClaw/
 │  │  ├─ stage2.py           # 第 2 阶段 prompt
 │  │  ├─ stage3.py           # 第 3 阶段节点与子 Agent prompt
 │  │  └─ stage4.py           # Context compression prompt
+│  ├─ skills/
+│  │  ├─ __init__.py         # 公共接口导出
+│  │  ├─ injector.py         # Prompt 注入（目录格式 / 完整指令格式）
+│  │  ├─ loader.py           # Skill 发现与 SKILL.md 解析
+│  │  └─ registry.py         # SkillRegistry（load / get / all）
 │  └─ tools/
 │     ├─ bash_tool.py        # 命令执行
 │     ├─ file_tools.py       # Read / Write / Edit
@@ -715,3 +778,5 @@ NekoClaw/
 ```bash
 uv run pytest -q
 ```
+
+测试覆盖工具（tools）、图节点（graph）、Skill 模块（skills）、CLI/TUI、checkpoint、session 和 trace。Skill 模块测试覆盖 frontmatter 解析、文件加载、目录扫描、注册表查询、prompt 注入和边界情况。

@@ -579,8 +579,8 @@ class NekoClawTuiApp(App[None]):
     def _handle_event(self, event: dict[str, Any]) -> None:
         """处理事件并更新 UI（流式阶段追踪）。
 
-        事件缓冲到当前阶段，阶段切换时创建 2 级嵌套卡片。
-        重要事件（verifier、final、chat）单独展示。
+        所有中间事件缓冲到一个阶段，直到 final 事件才刷写为 2 级嵌套卡片。
+        chat/user 事件单独展示，verifier 等不单独刷写。
 
         Args:
             event: 事件字典
@@ -590,21 +590,11 @@ class NekoClawTuiApp(App[None]):
             self._refresh_sidebar()
             return
         summary = summarize_event(event)
-        event_cat = self._event_category(summary)
-        # 重要事件：刷写当前阶段缓冲，单独展示
-        if summary.category in self._FLUSH_CATEGORIES or event_cat in ("success", "error"):
+        # final/chat/user：刷写缓冲后单独展示
+        if summary.category in {"final", "chat", "user"}:
             self._flush_phase()
             self._write_summary(summary)
         else:
-            # 检测阶段边界（graph_event node 变化时刷写旧阶段）
-            payload = event.get("event")
-            is_phase_start = (
-                event.get("type") == "graph_event"
-                and isinstance(payload, dict)
-                and any(node in self._PHASE_NODES for node in payload)
-            )
-            if is_phase_start and self._phase_buffer:
-                self._flush_phase()
             self._phase_buffer.append(summary)
         self._refresh_sidebar()
 
@@ -781,9 +771,7 @@ class NekoClawTuiApp(App[None]):
         return count_text
 
     # 需要单独展示的事件分类（不进阶段缓冲）
-    _FLUSH_CATEGORIES: set[str] = {"verifier", "final", "chat", "user"}
-    # 触发新阶段开始的 graph_event 节点
-    _PHASE_NODES: set[str] = {"planner", "actor", "codeAgent"}
+    _FLUSH_CATEGORIES: set[str] = {"final", "chat", "user"}
 
     def _flush_phase(self) -> None:
         """将当前阶段缓冲刷写为 2 级嵌套卡片组。
