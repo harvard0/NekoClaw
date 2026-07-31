@@ -77,8 +77,11 @@ def run_code_agent(
     memory = build_layered_memory({**state, "todos": todos}, node="codeAgent")
     writer(memory_event(memory, node="codeAgent"))
     model = create_model()
-    # 绑定所有可用工具，包括 TodoUpdateTool 和 SkillLoadTool
-    code_agent = model.bind_tools(build_tools(runtime) + [_build_todo_update_tool(todos), build_skill_load_tool(state)])
+    # 预构建所有工具（绑定到模型 + 用于执行），避免每次调用重复构建
+    skill_tool = build_skill_load_tool(state)
+    code_agent = model.bind_tools(build_tools(runtime) + [_build_todo_update_tool(todos), skill_tool])
+    tools_dict: dict[str, Any] = {tool.name: tool for tool in build_tools(runtime)}
+    tools_dict["SkillLoadTool"] = skill_tool
 
     writer(
         {
@@ -118,7 +121,7 @@ def run_code_agent(
                     "args": call.get("args", {}),
                 }
             )
-            tool_result, todos = _execute_code_agent_tool(runtime, todos, call, state=state)
+            tool_result, todos = _execute_code_agent_tool(runtime, todos, call, state=state, tools_dict=tools_dict)
             event = _tool_result_event(tool_result, node="codeAgent")
             tool_events.append(event)
             writer(event)
@@ -158,42 +161,39 @@ def run_code_agent(
     }
 
 
-def _execute_code_agent_tool(runtime: RuntimeState, todos: list[dict[str, str]], call: dict[str, Any], state: NekoGraphState | None = None):
+def _execute_code_agent_tool(
+    runtime: RuntimeState,
+    todos: list[dict[str, str]],
+    call: dict[str, Any],
+    state: NekoGraphState | None = None,
+    tools_dict: dict[str, Any] | None = None,
+):
     """执行代码代理的单个工具调用。
 
-    根据工具名称执行相应的操作，支持两种类型的工具：
-    1. TodoUpdateTool: 更新待办事项状态
-    2. 其他工具: 执行文件操作、命令执行等代码相关操作
-
     Args:
-        runtime: 运行时状态对象，包含可用工具信息
+        runtime: 运行时状态对象
         todos: 当前的待办事项列表
-        call: 工具调用信息字典，包含 name、args、id 等字段
+        call: 工具调用信息字典，包含 name、args、id
+        state: 图状态（向后兼容）
+        tools_dict: 预构建的工具映射表。为 None 时动态构建（向后兼容）。
 
     Returns:
-        tuple: 包含两个元素：
+        tuple: 
             - ToolMessage: 工具执行结果消息
             - list: 更新后的待办事项列表
-
-    Note:
-        - 对于 TodoUpdateTool，会直接更新 todos 列表并持久化
-        - 对于其他工具，会从 runtime 中获取工具并执行
-        - 工具执行异常会被捕获并返回错误信息
     """
     name = call.get("name", "")
     args = call.get("args") or {}
-    # 根据工具类型执行不同的操作
     if name == "TodoUpdateTool":
-        # 更新待办事项状态
         result = update_todo(todos, args.get("todo_id", ""), args.get("status", ""), args.get("note", ""))
         if result.get("ok"):
             todos = result["todos"]
     else:
-        # 执行其他代码工具（文件操作、命令执行、Skill 加载等）
-        tools = {tool.name: tool for tool in build_tools(runtime)}
-        if state is not None:
-            tools["SkillLoadTool"] = build_skill_load_tool(state)
-        tool = tools.get(name)
+        if tools_dict is None:
+            tools_dict = {tool.name: tool for tool in build_tools(runtime)}
+            if state is not None:
+                tools_dict["SkillLoadTool"] = build_skill_load_tool(state)
+        tool = tools_dict.get(name)
         if tool is None:
             result = {"ok": False, "error": f"unknown tool: {name}"}
         else:

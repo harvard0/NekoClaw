@@ -41,7 +41,7 @@ from nekoclaw.graph.memory import (
 )
 from nekoclaw.graph.state import NekoGraphState, TodoItem, VerificationCheck
 from nekoclaw.prompts.stage3 import PLANNER_PROMPT, VERIFIER_PROMPT
-from nekoclaw.prompts.stage4 import CONTEXT_COMPRESSION_PROMPT
+from nekoclaw.prompts.stage4 import CONTEXT_COMPRESSION_PROMPT, FINAL_SUMMARY_PROMPT
 from nekoclaw.providers.openai_provider import create_model
 from nekoclaw.tools import build_read_only_tools
 from nekoclaw.tools.todo_tool import persist_todos, write_todos
@@ -692,62 +692,90 @@ def verifier_route(state: NekoGraphState) -> str:
 
 
 def final_node(state: NekoGraphState) -> dict[str, Any]:
-    """终结节点：生成最终结果报告。
+    """终结节点：通过 LLM 生成自然语言结果总结。
 
-    汇总整个工作流的执行结果，包括：
-    - 执行状态（PASSED/FAILED）
-    - 计划摘要
-    - 待办事项完成情况
-    - 研究来源
-    - 验证结果和检查项
-    - 上下文压缩统计
+    将工作流执行结果交给 LLM，生成自然语言总结。
+    失败时回退到结构化报告，包括：
+    - 状态（通过/失败）
     - 代码智能体摘要
+    - 任务描述
+    - 计划摘要
+    - 待办事项
+    - 验证检查结果
+    - 研究来源
+    - 压缩事件
 
     Args:
         state: 当前图状态，包含所有执行结果。
 
     Returns:
-        包含 final_answer 字段的字典，包含格式化的最终报告。
-
-    Note:
-        最终报告采用纯文本格式，便于人类阅读。
-        所有信息都从状态中提取，不依赖外部存储。
+        包含 final_answer 和 result_summary 字段的字典。
     """
+    writer = _get_writer()
     status = "PASSED" if state.get("passed") else "FAILED"
-    # 格式化验证检查结果
+    task = state.get("task", "")
+    plan_summary = state.get("plan_summary", "")
+    code_summary = state.get("code_agent_summary") or state.get("last_actor_summary", "")
+    verifier_summary = state.get("verifier_summary", "")
+    # 格式化验证检查
     checks = "\n".join(
         f"- {check.get('name', 'check')}: {'PASS' if check.get('passed') else 'FAIL'} - {check.get('detail', '')}"
         for check in state.get("verification_checks", [])
     )
-    # 格式化待办事项列表
-    todos = "\n".join(f"- [{todo.get('status', '')}] {todo.get('content', '')}" for todo in state.get("todos", []))
-    # 格式化研究来源
-    sources = "\n".join(f"- {source.get('title', '')}: {source.get('url', '')}" for source in state.get("sources", []))
-    # 格式化压缩事件统计
-    compression_events = state.get("compression_events", [])
-    compression_text = "(none)"
-    if compression_events:
-        latest = compression_events[-1]
-        compression_text = (
-            f"{len(compression_events)} compression(s); "
-            f"latest {latest.get('before_tokens')} -> {latest.get('after_tokens')} tokens; "
-            f"removed {latest.get('removed_messages')} message(s)"
-        )
-    # 代码智能体摘要（核心工作结果）
-    code_summary = state.get("code_agent_summary") or state.get("last_actor_summary", "")
-    # 精简结果摘要：状态 + 核心结果，用于 TUI 状态栏和紧凑展示
-    result_summary = f"[{status}] {code_summary}" if code_summary else f"[{status}] Workflow completed."
-    # 构建完整报告
-    final_answer = (
-        f"LangGraph MultiAgent workflow finished: {status}\n\n"
-        f"Plan: {state.get('plan_summary', '')}\n\n"
-        f"Todos:\n{todos}\n\n"
-        f"Research sources:\n{sources or '(none)'}\n\n"
-        f"Verifier:\n{state.get('verifier_summary', '')}\n\n"
-        f"Checks:\n{checks or '(none)'}\n\n"
-        f"Context compression:\n{compression_text}\n\n"
-        f"CodeAgent summary:\n{code_summary}"
+    # 格式化待办事项
+    todos = "\n".join(
+        f"- [{todo.get('status', '')}] {todo.get('content', '')}" for todo in state.get("todos", [])
     )
+    # 格式化研究来源
+    sources = "\n".join(
+        f"- {s.get('title', '')}: {s.get('url', '')}" for s in state.get("sources", [])
+    )
+    # 构建 LLM 输入上下文
+    context = (
+        f"User task: {task}\n\n"
+        f"Status: {status}\n\n"
+        f"Plan: {plan_summary}\n\n"
+        f"Todos:\n{todos}\n\n"
+        f"Code agent summary:\n{code_summary}\n\n"
+        f"Verifier summary:\n{verifier_summary}\n\n"
+        f"Verification checks:\n{checks or '(none)'}\n\n"
+        f"Research sources:\n{sources or '(none)'}"
+    )
+    # 调用 LLM 生成自然语言总结
+    llm_summary = ""
+    try:
+        response = create_model().invoke([
+            SystemMessage(content=FINAL_SUMMARY_PROMPT),
+            HumanMessage(content=context),
+        ])
+        llm_summary = str(getattr(response, "content", "") or "").strip()
+    except Exception as exc:
+        writer({"type": "final_llm_error", "error": f"{type(exc).__name__}: {exc}"})
+    # LLM 失败时回退到结构化报告
+    if not llm_summary:
+        compression_events = state.get("compression_events", [])
+        compression_text = "(none)"
+        if compression_events:
+            latest = compression_events[-1]
+            compression_text = (
+                f"{len(compression_events)} compression(s); "
+                f"latest {latest.get('before_tokens')} -> {latest.get('after_tokens')} tokens"
+            )
+        llm_summary = (
+            f"[{status}] {code_summary or 'Workflow completed.'}\n\n"
+            f"Plan: {plan_summary}\n\n"
+            f"Todos:\n{todos}\n\n"
+            f"Verifier: {verifier_summary}\nChecks:\n{checks or '(none)'}\n\n"
+            f"Sources:\n{sources or '(none)'}\n\n"
+            f"Compression: {compression_text}"
+        )
+    # 防止 LLM 输出自身带 [PASSED]/[FAILED] 前缀导致双前缀
+    clean_summary = llm_summary.lstrip()
+    for prefix in ("[PASSED]", "[FAILED]"):
+        if clean_summary.startswith(prefix):
+            clean_summary = clean_summary[len(prefix):].lstrip()
+    final_answer = f"[{status}] {clean_summary}"
+    result_summary = f"[{status}] {code_summary}" if code_summary else f"[{status}] Workflow completed."
     return {"final_answer": final_answer, "result_summary": result_summary}
 
 
@@ -1019,7 +1047,7 @@ def _execute_read_only_tool(
     """
     name = call.get("name", "")
     args = call.get("args") or {}
-    # 使用预构建的工具映射表建
+    # 使用预构建的工具映射表
     if tools_dict is None:
         tools_dict = {tool.name: tool for tool in build_read_only_tools(state["runtime"])}
     tool = tools_dict.get(name)

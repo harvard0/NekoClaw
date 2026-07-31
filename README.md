@@ -215,7 +215,7 @@ sequenceDiagram
 | `context_monitor` | 无 | 估算当前上下文 token，决定是否触发压缩 |
 | `context_compressor` | 模型压缩 prompt / 分层记忆 | 删除旧 messages，生成可恢复的压缩上下文 |
 | `verifier` | `FileReadTool` / `GrepTool` / `BashTool` / `WebSearchTool` | 模型验收节点，只读检查，不修改文件 |
-| `final` | 无 | 汇总计划、来源、验收结果和运行方式 |
+| `final` | LLM 总结 | 通过 LLM 生成自然语言结果总结，包含完成状态、产出物和关键细节；失败时回退到结构化报告 |
 
 ### 工具列表
 
@@ -425,8 +425,8 @@ uv run nekoclaw tui "帮我创建一个简易的贪吃蛇游戏代码，并执�
 TUI 使用 `stream_session_events()` 维护持续 coding session：一次 TUI 会话默认绑定同一个 workspace，后续输入带着 session history、TODO、分层 memory、checkpoint 和 trace 继续推进。
 
 - 顶部展示 NekoClaw 状态和像素 logo
-- 中间展示事件时间线：plan、tool call/result、handoff、verifier、final、checkpoint、trace summary
-- 右侧展示当前 session、workspace、todo、工具调用数、审批数、checkpoint 和 trace 路径
+- 中间展示事件流：执行期间显示实时进度卡片，完成后事件按阶段分组展示为可折叠的嵌套卡片（Neko Working... → Planner/SearchAgent/CodeAgent → 具体事件）；verifier 验收结果和 final 结果独立展示
+- 右侧展示当前 session、workspace、phase（执行阶段和事件计数）、todo、工具调用数、审批数、checkpoint 和 trace 路径
 - 底部输入消息，按 Enter 发送；一个 turn 完成后可继续输入下一轮
 - 默认多轮复用同一个 workspace；输入 `/new` 切换到全新 session workspace
 - 高风险 BashTool 命令在 TUI 内弹出审批对话框
@@ -469,7 +469,7 @@ uv run nekoclaw --workspace .nekoclaw/workspaces/demo "帮我查阅鸣潮爱弥�
 12. 如果 verifier 失败，失败原因回到 `planner`，planner 再次分派子 Agent 修复
 13. 运行期间 checkpoint 持续刷新；中断后可用 `--resume <workspace>` 恢复
 14. Trace 旁路记录完整链路，结束时 CLI 展示 `Trace Summary`
-15. verifier 通过后进入 `final`，输出文件、来源、验收结论、压缩次数和运行方式
+15. verifier 通过后进入 `final`，通过 LLM 生成自然语言结果总结，输出完成状态、产出物和关键细节
 
 ## Workspace 生命周期
 

@@ -29,3 +29,19 @@ Return only JSON with these keys:
 - next_steps
 - risks
 """
+
+FINAL_SUMMARY_PROMPT = """You are the final summary node in NekoClaw.
+
+Your job is to generate a clear, concise natural-language summary of the
+workflow result. Write as if you are directly answering the user's original
+task request — not filing a technical report.
+
+Guidelines:
+- Start with what was accomplished (or what failed and why)
+- Mention concrete outputs (files created/modified, key results)
+- Include the plan summary, source URLs, and verification results
+- If verification passed, briefly confirm; if failed, explain what went wrong
+- Use the same language as the user's original task
+- Do NOT use markdown headers or bullet lists — write in flowing prose
+- Do NOT include internal metadata (token counts, compression stats, etc.)
+"""

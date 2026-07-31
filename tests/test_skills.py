@@ -1,22 +1,26 @@
 """NekoClaw Skill 模块测试。
 
 测试覆盖：
-- loader: YAML frontmatter 解析、单文件加载、目录扫描
-- registry: Skill 注册表加载、查询
-- injector: 目录格式化、完整指令格式化、Prompt 注入
+- loader: YAML frontmatter 解析、YAML 列表项、_unquote、body 偏移量、单文件加载、目录扫描
+- registry: Skill 注册表加载、workspace 参数、查询
+- injector: 目录格式化、完整指令格式化、Prompt 注入、SkillLoadTool 构建、state 注入
+- state: RuntimeState.skill_registry 字段
 - 边界情况：空目录、缺失字段、损坏文件
 """
 from __future__ import annotations
 
 from pathlib import Path
 
+from nekoclaw.core.state import RuntimeState
 from nekoclaw.skills.injector import (
+    build_skill_load_tool,
     format_skill_catalog_for_prompt,
     format_skills_for_prompt,
     inject_skill_catalog_into_prompt,
     inject_skills_into_prompt,
+    inject_skills_into_state_prompt,
 )
-from nekoclaw.skills.loader import SkillDef, _parse_frontmatter, discover_skills, load_skill_from_file
+from nekoclaw.skills.loader import SkillDef, _parse_frontmatter, _unquote, discover_skills, load_skill_from_file
 from nekoclaw.skills.registry import SkillRegistry
 
 
@@ -63,6 +67,59 @@ def test_parse_frontmatter_comments() -> None:
     metadata, body = _parse_frontmatter(text)
     assert metadata["name"] == "test"
     assert "# This is a comment" not in metadata
+
+
+def test_parse_frontmatter_yaml_list() -> None:
+    """解析 YAML 列表项（- item 格式）。"""
+    text = "---\nname: test\ndescription: desc\ntags:\n- coding\n- automation\n---\n\nBody."
+    metadata, body = _parse_frontmatter(text)
+    assert metadata["name"] == "test"
+    assert metadata["tags"] == ["coding", "automation"]
+
+
+def test_parse_frontmatter_yaml_list_with_quotes() -> None:
+    """解析带引号的 YAML 列表项。"""
+    text = '---\nname: test\ndescription: desc\ntags:\n- "hello world"\n- \'foo bar\'\n---\n\nBody.'
+    metadata, body = _parse_frontmatter(text)
+    assert metadata["tags"] == ["hello world", "foo bar"]
+
+
+def test_parse_frontmatter_body_offset_preserves_whitespace() -> None:
+    """body 从原始 text 提取，保留前导空白。"""
+    text = "  \n---\nname: x\ndescription: y\n---\n\nBody content."
+    metadata, body = _parse_frontmatter(text)
+    assert metadata["name"] == "x"
+    assert body == "Body content."
+
+
+def test_unquote_double_quotes() -> None:
+    """去除双引号。"""
+    assert _unquote('"hello"') == "hello"
+
+
+def test_unquote_single_quotes() -> None:
+    """去除单引号。"""
+    assert _unquote("'hello'") == "hello"
+
+
+def test_unquote_no_quotes() -> None:
+    """无引号时返回原值。"""
+    assert _unquote("hello") == "hello"
+
+
+def test_unquote_empty_string() -> None:
+    """空字符串返回空字符串。"""
+    assert _unquote("") == ""
+
+
+def test_unquote_single_char() -> None:
+    """单字符不被视为引号。"""
+    assert _unquote("x") == "x"
+
+
+def test_unquote_mismatched_quotes() -> None:
+    """不匹配的引号不被去除。"""
+    assert _unquote('"hello\'') == '"hello\''
 
 
 def test_load_skill_from_file_valid(tmp_path: Path) -> None:
@@ -246,6 +303,45 @@ def test_skill_registry_load_nonexistent_dir(tmp_path: Path) -> None:
     assert count == 0
 
 
+def test_skill_registry_load_with_workspace(tmp_path: Path) -> None:
+    """通过 workspace 参数加载 Skill。"""
+    skills_dir = tmp_path / ".agents" / "skills" / "my-skill"
+    skills_dir.mkdir(parents=True)
+    (skills_dir / "SKILL.md").write_text(
+        "---\nname: my-skill\ndescription: From workspace\n---\n\nContent.",
+        encoding="utf-8",
+    )
+
+    registry = SkillRegistry()
+    count = registry.load(workspace=tmp_path)
+    assert count == 1
+    assert registry.get("my-skill") is not None
+
+
+def test_skill_registry_load_skills_dir_overrides_workspace(tmp_path: Path) -> None:
+    """显式 skills_dir 优先于 workspace。"""
+    # workspace 内的 Skill
+    ws_skills = tmp_path / "ws" / ".agents" / "skills" / "ws-skill"
+    ws_skills.mkdir(parents=True)
+    (ws_skills / "SKILL.md").write_text(
+        "---\nname: ws-skill\ndescription: Workspace skill\n---\n\nContent.",
+        encoding="utf-8",
+    )
+    # 显式指定的 Skill 目录
+    explicit_skills = tmp_path / "explicit" / "my-skill"
+    explicit_skills.mkdir(parents=True)
+    (explicit_skills / "SKILL.md").write_text(
+        "---\nname: explicit-skill\ndescription: Explicit skill\n---\n\nContent.",
+        encoding="utf-8",
+    )
+
+    registry = SkillRegistry()
+    count = registry.load(skills_dir=tmp_path / "explicit", workspace=tmp_path / "ws")
+    assert count == 1
+    assert registry.get("explicit-skill") is not None
+    assert registry.get("ws-skill") is None
+
+
 # ── injector 测试 ──────────────────────────────────────────────
 
 
@@ -355,6 +451,106 @@ def test_inject_preserves_original() -> None:
     full_result = inject_skills_into_prompt(base, skills)
     assert "Original prompt content." in catalog_result
     assert "Original prompt content." in full_result
+
+
+# ── build_skill_load_tool 测试 ──────────────────────────────────────
+
+
+def _make_state_with_skill(tmp_path: Path, skill_name: str = "test-skill") -> dict:
+    """构建包含 SkillRegistry 的 state 字典。"""
+    skills_dir = tmp_path / ".agents" / "skills" / skill_name
+    skills_dir.mkdir(parents=True)
+    (skills_dir / "SKILL.md").write_text(
+        f"---\nname: {skill_name}\ndescription: Test skill\n---\n\nSkill instructions.",
+        encoding="utf-8",
+    )
+    registry = SkillRegistry()
+    registry.load(workspace=tmp_path)
+    runtime = RuntimeState(workspace=tmp_path, skill_registry=registry)
+    return {"runtime": runtime, "task": "test task"}
+
+
+def test_build_skill_load_tool_returns_functional_tool(tmp_path: Path) -> None:
+    """SkillLoadTool 能正确加载已注册的 Skill。"""
+    state = _make_state_with_skill(tmp_path)
+    tool = build_skill_load_tool(state)
+    assert tool.name == "SkillLoadTool"
+
+    result = tool.invoke({"name": "test-skill"})
+    assert result["ok"] is True
+    assert result["name"] == "test-skill"
+    assert "Skill instructions." in result["content"]
+
+
+def test_build_skill_load_tool_missing_skill(tmp_path: Path) -> None:
+    """请求不存在的 Skill 时返回错误。"""
+    state = _make_state_with_skill(tmp_path)
+    tool = build_skill_load_tool(state)
+
+    result = tool.invoke({"name": "nonexistent"})
+    assert result["ok"] is False
+    assert "not found" in result["error"]
+    assert "available" in result
+
+
+def test_build_skill_load_tool_no_runtime() -> None:
+    """state 无 runtime 时返回错误。"""
+    tool = build_skill_load_tool({})
+    result = tool.invoke({"name": "any"})
+    assert result["ok"] is False
+    assert "no runtime" in result["error"]
+
+
+def test_build_skill_load_tool_no_registry(tmp_path: Path) -> None:
+    """runtime 无 skill_registry 时返回错误。"""
+    runtime = RuntimeState(workspace=tmp_path)
+    tool = build_skill_load_tool({"runtime": runtime})
+    result = tool.invoke({"name": "any"})
+    assert result["ok"] is False
+    assert "no skill registry" in result["error"]
+
+
+# ── inject_skills_into_state_prompt 测试 ──────────────────────────────
+
+
+def test_inject_skills_into_state_prompt_with_skills(tmp_path: Path) -> None:
+    """从 state 中获取 registry 并注入目录。"""
+    state = _make_state_with_skill(tmp_path)
+    result = inject_skills_into_state_prompt(state, "Base prompt.")
+    assert "Base prompt." in result
+    assert "## Available Skills" in result
+    assert "test-skill" in result
+
+
+def test_inject_skills_into_state_prompt_no_runtime() -> None:
+    """state 无 runtime 时返回原始提示词。"""
+    base = "Base prompt."
+    result = inject_skills_into_state_prompt({}, base)
+    assert result == base
+
+
+def test_inject_skills_into_state_prompt_empty_registry(tmp_path: Path) -> None:
+    """registry 为空时返回原始提示词。"""
+    runtime = RuntimeState(workspace=tmp_path, skill_registry=SkillRegistry())
+    base = "Base prompt."
+    result = inject_skills_into_state_prompt({"runtime": runtime}, base)
+    assert result == base
+
+
+# ── RuntimeState.skill_registry 测试 ──────────────────────────────
+
+
+def test_runtime_state_skill_registry_defaults_to_none(tmp_path: Path) -> None:
+    """RuntimeState 的 skill_registry 默认为 None。"""
+    runtime = RuntimeState(workspace=tmp_path)
+    assert runtime.skill_registry is None
+
+
+def test_runtime_state_accepts_skill_registry(tmp_path: Path) -> None:
+    """RuntimeState 构造时可传入 SkillRegistry。"""
+    registry = SkillRegistry()
+    runtime = RuntimeState(workspace=tmp_path, skill_registry=registry)
+    assert runtime.skill_registry is registry
 
 
 # ── integration 测试 ──────────────────────────────────────────────

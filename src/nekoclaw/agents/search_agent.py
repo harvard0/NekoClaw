@@ -68,8 +68,9 @@ def run_search_agent(
     """
     writer = writer or (lambda _: None)
     model = create_model()
-    # 绑定网络搜索工具
-    search_agent = model.bind_tools([build_web_search_tool()])
+    # 预构建搜索工具（绑定到模型 + 用于执行），避免每次调用重复构建
+    web_tool = build_web_search_tool()
+    search_agent = model.bind_tools([web_tool])
     # 构建初始消息序列
     messages = [
         SystemMessage(content=SEARCH_AGENT_PROMPT),
@@ -109,7 +110,7 @@ def run_search_agent(
             writer({"type": "tool_call", "node": "searchAgent", "name": call.get("name"), "args": args})
             
             # 执行搜索工具调用
-            tool_result = _execute_search_tool(call)
+            tool_result = _execute_search_tool(call, tool=web_tool)
             
             # 记录工具调用事件
             event = _tool_result_event(tool_result)
@@ -157,23 +158,18 @@ def run_search_agent(
     return result
 
 
-def _execute_search_tool(call: dict[str, Any]) -> ToolMessage:
+def _execute_search_tool(call: dict[str, Any], tool: Any | None = None) -> ToolMessage:
     """执行搜索工具调用。
 
-    根据工具调用信息执行网络搜索，并返回标准化的工具消息。
-
     Args:
-        call: 工具调用信息字典，包含 name、args、id 等字段
+        call: 工具调用信息字典，包含 name、args、id
+        tool: 预构建的搜索工具。为 None 时动态构建（向后兼容）。
 
     Returns:
-        ToolMessage: 工具执行结果消息，包含 JSON 格式的结果内容
-
-    Note:
-        - 如果工具名称不匹配，返回错误信息
-        - 工具执行异常会被捕获并返回错误信息
-        - 结果以 JSON 格式存储在 ToolMessage 中
+        ToolMessage: 工具执行结果消息
     """
-    tool = build_web_search_tool()
+    if tool is None:
+        tool = build_web_search_tool()
     name = call.get("name", "")
     args = call.get("args") or {}
     # 验证工具名称是否匹配

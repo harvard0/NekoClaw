@@ -79,7 +79,10 @@ def load_skill_from_file(path: Path) -> SkillDef | None:
         return None
 
     name = str(frontmatter.get("name") or "").strip()
-    description = str(frontmatter.get("description") or "").strip()
+    raw_desc = frontmatter.get("description") or ""
+    # YAML 列表语法（description: 后跟 - item 行）会解析为 list
+    description = " ".join(raw_desc) if isinstance(raw_desc, list) else str(raw_desc)
+    description = description.strip()
     if not name or not description:
         logger.warning("skill file %s missing name or description in frontmatter", path)
         return None

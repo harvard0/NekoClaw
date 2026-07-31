@@ -259,3 +259,83 @@ def test_approval_gate_returns_decision() -> None:
     gate.resolve(True)
 
     assert gate.wait().approved is True
+
+
+def test_tui_buffers_events_and_flushes_on_final(tmp_path) -> None:
+    """中间事件缓冲到 _phase_buffer，final 刷写为嵌套卡片。"""
+
+    def fake_stream(*args, **kwargs):
+        yield {"type": "workspace", "path": str(tmp_path / "ws")}
+        # 中间事件：应被缓冲
+        yield {
+            "type": "custom_event",
+            "event": {"type": "tool_call", "node": "planner", "name": "BashTool", "args": {"command": "ls"}},
+        }
+        yield {
+            "type": "custom_event",
+            "event": {"type": "tool_result", "node": "planner", "name": "BashTool", "result": {"ok": True}},
+        }
+        # final：应刷写缓冲并单独展示
+        yield {
+            "type": "graph_event",
+            "event": {"final": {"final_answer": "[PASSED] done", "result_summary": "[PASSED] done"}},
+        }
+
+    async def run() -> None:
+        app = NekoClawTuiApp(initial_task="test", stream_factory=fake_stream)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.3)
+            # 缓冲应在刷写后清空
+            assert len(app._phase_buffer) == 0
+            # 应有事件卡片（嵌套组 + final）
+            events = app.query_one("#events")
+            assert len(events.children) >= 2
+
+    asyncio.run(run())
+
+
+def test_tui_live_card_updates_during_execution(tmp_path) -> None:
+    """实时占位卡片在事件缓冲期间更新。"""
+
+    def fake_stream(*args, **kwargs):
+        yield {"type": "workspace", "path": str(tmp_path / "ws")}
+        yield {
+            "type": "custom_event",
+            "event": {"type": "tool_call", "node": "planner", "name": "BashTool", "args": {"command": "ls"}},
+        }
+        yield {
+            "type": "custom_event",
+            "event": {"type": "tool_call", "node": "planner", "name": "WriteTool", "args": {"path": "a.txt"}},
+        }
+        yield {
+            "type": "graph_event",
+            "event": {"final": {"final_answer": "[PASSED] done", "result_summary": "[PASSED] done"}},
+        }
+
+    async def run() -> None:
+        app = NekoClawTuiApp(initial_task="test", stream_factory=fake_stream)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.3)
+            # final 后 live card 应被移除
+            assert app._live_card is None
+
+    asyncio.run(run())
+
+
+def test_tui_infer_phase_from_buffer() -> None:
+    """_infer_phase 从缓冲区最后一个事件推断阶段。"""
+    from nekoclaw.cli.event_summary import EventSummary
+
+    async def run() -> None:
+        app = NekoClawTuiApp(stream_factory=lambda *a, **kw: [])
+        async with app.run_test(size=(100, 30)) as pilot:
+            app._phase_buffer = [
+                EventSummary("Intent Router", "route: workflow", "intent", "cyan"),
+                EventSummary("planner · BashTool", "ls", "tool_call", "magenta"),
+            ]
+            assert app._infer_phase() == "planner"
+
+            app._phase_buffer = []
+            assert app._infer_phase() == "init"
+
+    asyncio.run(run())

@@ -323,3 +323,40 @@ def test_print_custom_event_handles_trace_summary(capsys) -> None:
     output = capsys.readouterr().out
     assert "Trace Summary" in output
     assert "interrupted" in output
+
+
+def test_summarize_graph_event_final_uses_final_answer() -> None:
+    """summarize_graph_event 对 final 节点优先使用 final_answer。"""
+    from nekoclaw.cli.event_summary import summarize_graph_event
+
+    summary = summarize_graph_event({
+        "final": {
+            "final_answer": "[PASSED] 已完成 HTML 文件创建，所有验收通过。",
+            "result_summary": "[PASSED] done",
+        }
+    })
+    assert summary.category == "final"
+    assert "已完成" in summary.body
+    assert summary.body.startswith("[PASSED]")
+
+
+def test_summarize_graph_event_final_falls_back_to_result_summary() -> None:
+    """final_answer 为空时回退到 result_summary。"""
+    from nekoclaw.cli.event_summary import summarize_graph_event
+
+    summary = summarize_graph_event({
+        "final": {
+            "final_answer": "",
+            "result_summary": "[PASSED] created file",
+        }
+    })
+    assert "created file" in summary.body
+
+
+def test_summarize_graph_event_final_falls_back_to_update() -> None:
+    """final_answer 和 result_summary 都为空时使用 update 本身。"""
+    from nekoclaw.cli.event_summary import summarize_graph_event
+
+    summary = summarize_graph_event({"final": {"status": "done"}})
+    assert summary.category == "final"
+    assert len(summary.body) > 0

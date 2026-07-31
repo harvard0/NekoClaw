@@ -351,6 +351,9 @@ class NekoClawTuiApp(App[None]):
         # 流式阶段追踪：按 node 分组缓冲，阶段结束时创建 2 级嵌套卡片
         self._phase_buffer: list[EventSummary] = []  # 当前阶段的事件缓冲
         self._last_final_answer: str = ""
+        # 实时占位卡片：任务执行期间在事件流中显示进展
+        self._live_card: Vertical | None = None
+        self._live_body: Static | None = None
 
     def compose(self) -> ComposeResult:
         """构建 UI 布局。
@@ -591,12 +594,15 @@ class NekoClawTuiApp(App[None]):
             self._refresh_sidebar()
             return
         summary = summarize_event(event)
-        # final/chat/user：刷写缓冲后单独展示
-        if summary.category in {"final", "chat", "user"}:
+        # 重要事件：刷写缓冲后单独展示
+        if summary.category in self._FLUSH_CATEGORIES:
             self._flush_phase()
             self._write_summary(summary)
         else:
             self._phase_buffer.append(summary)
+            self._ensure_live_card()
+            phase = self._infer_phase()
+            self._update_live_card(f"{phase} · {len(self._phase_buffer)} events buffered")
         self._refresh_sidebar()
 
     def _update_state_from_event(self, event: dict[str, Any]) -> None:
@@ -740,6 +746,9 @@ class NekoClawTuiApp(App[None]):
         table.add_column(style="bold cyan", no_wrap=True)
         table.add_column()
         table.add_row("status", status)
+        if self.running and self._phase_buffer:
+            phase = self._infer_phase()
+            table.add_row("phase", f"{phase} ({len(self._phase_buffer)} events)")
         table.add_row("turns", str(self.run_count))
         table.add_row("session", shorten(self.session_id or "(starting)", 24))
         table.add_row("route", self.last_route or "(none)")
@@ -771,8 +780,54 @@ class NekoClawTuiApp(App[None]):
             return f"{count_text}\n{shorten(current.get('content', current.get('description', '')), 120)}"
         return count_text
 
+    def _infer_phase(self) -> str:
+        """从缓冲区最后一个事件推断当前执行阶段。
+
+        Returns:
+            str: 当前阶段名称
+        """
+        if not self._phase_buffer:
+            return "init"
+        last = self._phase_buffer[-1]
+        title = last.title
+        if " · " in title:
+            return title.split(" · ")[0]
+        return last.category
+
+    def _ensure_live_card(self) -> None:
+        """确保实时占位卡片存在。首次调用时创建并挂载。"""
+        if self._live_card is not None:
+            return
+        events = self.query_one("#events", VerticalScroll)
+        self._live_body = Static(Text("working...", style="#9aa4a6"), classes="event-summary")
+        self._live_card = Vertical(
+            Static(Text("● Neko Working...", style="bold #f4bf75")),
+            self._live_body,
+            classes="event-card event-running",
+        )
+        self._live_card.styles.height = "auto"
+        events.mount(self._live_card)
+        events.scroll_end(animate=False)
+
+    def _update_live_card(self, text: str) -> None:
+        """更新实时占位卡片内容。
+
+        Args:
+            text: 显示的最新状态文本
+        """
+        if self._live_body is not None:
+            self._live_body.update(Text(text, style="#9aa4a6"))
+        self.query_one("#events", VerticalScroll).scroll_end(animate=False)
+
+    def _remove_live_card(self) -> None:
+        """移除实时占位卡片。"""
+        if self._live_card is not None:
+            self._live_card.remove()
+            self._live_card = None
+            self._live_body = None
+
     # 需要单独展示的事件分类（不进阶段缓冲）
-    _FLUSH_CATEGORIES: set[str] = {"final", "chat", "user"}
+    _FLUSH_CATEGORIES: set[str] = {"final", "verifier", "chat", "user"}
 
     def _flush_phase(self) -> None:
         """将当前阶段缓冲刷写为 2 级嵌套卡片组。
@@ -787,6 +842,7 @@ class NekoClawTuiApp(App[None]):
         """
         if not self._phase_buffer:
             return
+        self._remove_live_card()
         buf = self._phase_buffer
         self._phase_buffer = []
         events = self.query_one("#events", VerticalScroll)
@@ -939,9 +995,9 @@ class NekoClawTuiApp(App[None]):
             status = self._line_value(body, "status")
             tools = self._line_value(body, "tools")
             return " · ".join(part for part in [f"status {status}" if status else "", f"tools {tools}" if tools else ""] if part)
-        # 最终事件：显示完整结果摘要
+        # 最终事件：LLM 总结，限制最大长度防止布局溢出
         if summary.category == "final":
-            return shorten(body, 600)
+            return shorten(body, 3000)
         # 验证器事件：显示首行内容
         if summary.category == "verifier":
             return shorten(body.splitlines()[0] if body.splitlines() else body, 180)

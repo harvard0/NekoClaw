@@ -12,6 +12,8 @@ from nekoclaw.graph.nodes import (
     AEMEATH_COMMANDS,
     _call_code_agent_tool,
     _call_search_agent_tool,
+    _execute_planner_tool,
+    _execute_read_only_tool,
     chat_responder_node,
     context_compressor_node,
     context_compressor_route,
@@ -93,7 +95,13 @@ def test_verifier_routes_to_final_at_max_attempts() -> None:
     assert verifier_route({"passed": False, "attempts": 3, "max_attempts": 3}) == "final"
 
 
-def test_final_node_reports_multiagent_status() -> None:
+def test_final_node_reports_multiagent_status(monkeypatch) -> None:
+    class FakeModel:
+        def invoke(self, messages):
+            return AIMessage(content="已完成所有任务，HTML 文件创建成功并通过验证。")
+
+    monkeypatch.setattr("nekoclaw.graph.nodes.create_model", lambda: FakeModel())
+
     result = final_node(
         {
             "passed": True,
@@ -107,8 +115,157 @@ def test_final_node_reports_multiagent_status() -> None:
     )
 
     assert "PASSED" in result["final_answer"]
+    assert len(result["final_answer"]) > 20
+    assert "result_summary" in result
+
+
+def test_final_node_produces_result_summary_passed(monkeypatch) -> None:
+    """final_node 返回 result_summary 字段，包含状态和代码摘要。"""
+
+    class FakeModel:
+        def invoke(self, messages):
+            return AIMessage(content="done")
+
+    monkeypatch.setattr("nekoclaw.graph.nodes.create_model", lambda: FakeModel())
+
+    result = final_node(
+        {
+            "passed": True,
+            "plan_summary": "plan",
+            "todos": [],
+            "verification_checks": [],
+            "sources": [],
+            "code_agent_summary": "Created HTML file",
+            "verifier_summary": "ok",
+        }
+    )
+    assert "result_summary" in result
+    assert result["result_summary"] == "[PASSED] Created HTML file"
+
+
+def test_final_node_produces_result_summary_failed(monkeypatch) -> None:
+    """验证失败时 result_summary 包含 FAILED。"""
+
+    class FakeModel:
+        def invoke(self, messages):
+            return AIMessage(content="failed")
+
+    monkeypatch.setattr("nekoclaw.graph.nodes.create_model", lambda: FakeModel())
+
+    result = final_node(
+        {
+            "passed": False,
+            "plan_summary": "plan",
+            "todos": [],
+            "verification_checks": [],
+            "sources": [],
+            "code_agent_summary": "partial work",
+            "verifier_summary": "missing file",
+        }
+    )
+    assert result["result_summary"] == "[FAILED] partial work"
+
+
+def test_final_node_result_summary_fallback_when_empty(monkeypatch) -> None:
+    """无 code_agent_summary 时使用默认文本。"""
+
+    class FakeModel:
+        def invoke(self, messages):
+            return AIMessage(content="done")
+
+    monkeypatch.setattr("nekoclaw.graph.nodes.create_model", lambda: FakeModel())
+
+    result = final_node(
+        {
+            "passed": True,
+            "plan_summary": "plan",
+            "todos": [],
+            "verification_checks": [],
+            "sources": [],
+            "verifier_summary": "ok",
+        }
+    )
+    assert result["result_summary"] == "[PASSED] Workflow completed."
+
+
+def test_final_node_uses_llm_summary(monkeypatch) -> None:
+    """final_node 通过 LLM 生成自然语言总结。"""
+
+    class FakeModel:
+        def invoke(self, messages):
+            return AIMessage(content="已完成 HTML 文件的创建，所有验收标准均已满足。")
+
+    monkeypatch.setattr("nekoclaw.graph.nodes.create_model", lambda: FakeModel())
+
+    result = final_node(
+        {
+            "task": "创建HTML",
+            "passed": True,
+            "plan_summary": "demo plan",
+            "todos": [{"content": "write page", "status": "completed"}],
+            "verification_checks": [{"name": "html", "passed": True, "detail": "ok"}],
+            "sources": [{"title": "source", "url": "https://example.com"}],
+            "code_agent_summary": "done",
+            "verifier_summary": "looks good",
+        }
+    )
+    assert "[PASSED]" in result["final_answer"]
+    assert "已完成" in result["final_answer"]
+    assert result["result_summary"] == "[PASSED] done"
+
+
+def test_final_node_llm_failure_fallback(monkeypatch) -> None:
+    """LLM 失败时回退到结构化报告。"""
+
+    class FailingModel:
+        def invoke(self, messages):
+            raise RuntimeError("API unavailable")
+
+    monkeypatch.setattr("nekoclaw.graph.nodes.create_model", lambda: FailingModel())
+
+    result = final_node(
+        {
+            "task": "创建HTML",
+            "passed": True,
+            "plan_summary": "demo plan",
+            "todos": [],
+            "verification_checks": [{"name": "html", "passed": True, "detail": "ok"}],
+            "sources": [],
+            "code_agent_summary": "done",
+            "verifier_summary": "ok",
+        }
+    )
+    assert "[PASSED]" in result["final_answer"]
     assert "demo plan" in result["final_answer"]
-    assert "https://example.com" in result["final_answer"]
+    assert "ok" in result["final_answer"]
+
+
+def test_final_node_fallback_includes_compression(monkeypatch) -> None:
+    """LLM 失败回退时包含压缩统计。"""
+
+    class FailingModel:
+        def invoke(self, messages):
+            raise RuntimeError("API unavailable")
+
+    monkeypatch.setattr("nekoclaw.graph.nodes.create_model", lambda: FailingModel())
+
+    result = final_node(
+        {
+            "task": "test",
+            "passed": True,
+            "plan_summary": "plan",
+            "todos": [],
+            "verification_checks": [],
+            "sources": [],
+            "code_agent_summary": "done",
+            "verifier_summary": "ok",
+            "compression_events": [
+                {"before_tokens": 100000, "after_tokens": 50000, "removed_messages": 10}
+            ],
+        }
+    )
+    assert "1 compression" in result["final_answer"]
+    assert "100000" in result["final_answer"]
 
 
 def test_workflow_compiles_without_fixed_actor_node() -> None:
@@ -405,3 +562,75 @@ def test_history_summary_read_missing_file(tmp_path: Path) -> None:
     assert result["ok"] is True
     assert result["exists"] is False
     assert result["content"] == ""
+
+
+# ── _execute_planner_tool / _execute_read_only_tool 测试 ──────────────
+
+
+def test_execute_planner_tool_with_tools_dict(tmp_path: Path) -> None:
+    """_execute_planner_tool 使用传入的 tools_dict 解析工具。"""
+    from langchain_core.tools import StructuredTool
+
+    call_result = {"ok": True, "data": "from mock tool"}
+    mock_tool = StructuredTool.from_function(
+        name="MockTool",
+        func=lambda: call_result,
+        description="A mock tool.",
+    )
+    tools_dict = {"MockTool": mock_tool}
+    state = {"runtime": RuntimeState(workspace=tmp_path)}
+
+    result = _execute_planner_tool(state, lambda e: None, {"name": "MockTool", "args": {}, "id": "call-1"}, tools_dict)
+
+    import json
+    parsed = json.loads(result.content)
+    assert parsed["ok"] is True
+    assert parsed["data"] == "from mock tool"
+
+
+def test_execute_planner_tool_unknown_tool_with_dict(tmp_path: Path) -> None:
+    """tools_dict 中不存在的工具返回错误。"""
+    state = {"runtime": RuntimeState(workspace=tmp_path)}
+    tools_dict = {"SomeTool": None}
+
+    result = _execute_planner_tool(state, lambda e: None, {"name": "MissingTool", "args": {}, "id": "call-1"}, tools_dict)
+
+    import json
+    parsed = json.loads(result.content)
+    assert parsed["ok"] is False
+    assert "unknown tool" in parsed["error"]
+
+
+def test_execute_read_only_tool_with_tools_dict(tmp_path: Path) -> None:
+    """_execute_read_only_tool 使用传入的 tools_dict 解析工具。"""
+    from langchain_core.tools import StructuredTool
+
+    call_result = {"ok": True, "output": "read result"}
+    mock_tool = StructuredTool.from_function(
+        name="MockReadTool",
+        func=lambda: call_result,
+        description="A mock read tool.",
+    )
+    tools_dict = {"MockReadTool": mock_tool}
+    state = {"runtime": RuntimeState(workspace=tmp_path)}
+
+    result = _execute_read_only_tool(state, {"name": "MockReadTool", "args": {}, "id": "call-1"}, tools_dict)
+
+    import json
+    parsed = json.loads(result.content)
+    assert parsed["ok"] is True
+    assert parsed["output"] == "read result"
+
+
+def test_execute_read_only_tool_backward_compat_none(tmp_path: Path) -> None:
+    """tools_dict=None 时回退到从 runtime 动态构建。"""
+    runtime = RuntimeState(workspace=tmp_path)
+    state = {"runtime": runtime}
+
+    # FileReadTool 是 build_read_only_tools 中的工具
+    result = _execute_read_only_tool(state, {"name": "FileReadTool", "args": {"file_path": "nonexistent.txt"}, "id": "call-1"}, None)
+
+    import json
+    parsed = json.loads(result.content)
+    # 文件不存在，但工具应该被正确解析并执行（返回错误而非 unknown tool）
+    assert "ok" in parsed
