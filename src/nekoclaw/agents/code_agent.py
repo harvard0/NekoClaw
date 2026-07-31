@@ -26,7 +26,7 @@ from nekoclaw.core.state import RuntimeState
 from nekoclaw.graph.memory import build_layered_memory, format_layered_memory_for_prompt, memory_event
 from nekoclaw.graph.state import NekoGraphState
 from nekoclaw.prompts.stage3 import CODE_AGENT_PROMPT
-from nekoclaw.skills.injector import inject_skill_catalog_into_prompt
+from nekoclaw.skills.injector import build_skill_load_tool, inject_skills_into_state_prompt
 from nekoclaw.providers.openai_provider import create_model
 from nekoclaw.tools import build_tools
 from nekoclaw.tools.todo_tool import persist_todos, update_todo
@@ -78,7 +78,7 @@ def run_code_agent(
     writer(memory_event(memory, node="codeAgent"))
     model = create_model()
     # 绑定所有可用工具，包括 TodoUpdateTool 和 SkillLoadTool
-    code_agent = model.bind_tools(build_tools(runtime) + [_build_todo_update_tool(todos), _build_skill_load_tool(state)])
+    code_agent = model.bind_tools(build_tools(runtime) + [_build_todo_update_tool(todos), build_skill_load_tool(state)])
 
     writer(
         {
@@ -91,7 +91,7 @@ def run_code_agent(
     )
 
     # 注入匹配的 Skill 指令到系统提示词
-    code_agent_prompt = _inject_skills(state, CODE_AGENT_PROMPT)
+    code_agent_prompt = inject_skills_into_state_prompt(state, CODE_AGENT_PROMPT)
 
     messages = [
         SystemMessage(content=code_agent_prompt),
@@ -118,7 +118,7 @@ def run_code_agent(
                     "args": call.get("args", {}),
                 }
             )
-            tool_result, todos = _execute_code_agent_tool(runtime, todos, call)
+            tool_result, todos = _execute_code_agent_tool(runtime, todos, call, state=state)
             event = _tool_result_event(tool_result, node="codeAgent")
             tool_events.append(event)
             writer(event)
@@ -158,7 +158,7 @@ def run_code_agent(
     }
 
 
-def _execute_code_agent_tool(runtime: RuntimeState, todos: list[dict[str, str]], call: dict[str, Any]):
+def _execute_code_agent_tool(runtime: RuntimeState, todos: list[dict[str, str]], call: dict[str, Any], state: NekoGraphState | None = None):
     """执行代码代理的单个工具调用。
 
     根据工具名称执行相应的操作，支持两种类型的工具：
@@ -189,8 +189,10 @@ def _execute_code_agent_tool(runtime: RuntimeState, todos: list[dict[str, str]],
         if result.get("ok"):
             todos = result["todos"]
     else:
-        # 执行其他代码工具（文件操作、命令执行等）
+        # 执行其他代码工具（文件操作、命令执行、Skill 加载等）
         tools = {tool.name: tool for tool in build_tools(runtime)}
+        if state is not None:
+            tools["SkillLoadTool"] = build_skill_load_tool(state)
         tool = tools.get(name)
         if tool is None:
             result = {"ok": False, "error": f"unknown tool: {name}"}
@@ -281,71 +283,6 @@ def _code_agent_input(state: NekoGraphState, instruction: str, memory: dict[str,
         parts.append("Session context for this multi-turn coding session:\n" + str(state.get("session_context", "")))
     parts.append("Layered memory snapshot:\n" + format_layered_memory_for_prompt(memory))
     return "\n\n".join(parts)
-
-
-def _build_skill_load_tool(state: NekoGraphState) -> StructuredTool:
-    """构建 Skill 加载工具。
-
-    创建一个工具，让 LLM 能够按名称加载指定 Skill 的完整指令内容。
-
-    Args:
-        state: 当前图状态，包含 runtime（含 skill_registry）。
-
-    Returns:
-        SkillLoadTool 实例。
-    """
-    def _load_skill(name: str) -> dict[str, Any]:
-        runtime = state.get("runtime")
-        if runtime is None:
-            return {"ok": False, "error": "no runtime available"}
-        registry = getattr(runtime, "skill_registry", None)
-        if registry is None:
-            return {"ok": False, "error": "no skill registry available"}
-        skill = registry.get(name)
-        if skill is None:
-            available = [s.name for s in registry.all()]
-            return {"ok": False, "error": f"skill '{name}' not found", "available": available}
-        return {
-            "ok": True,
-            "name": skill.name,
-            "description": skill.description,
-            "content": skill.content,
-        }
-
-    return StructuredTool.from_function(
-        name="SkillLoadTool",
-        func=_load_skill,
-        description=(
-            "Load the full instructions for a named skill. "
-            "Args: name (the skill name from the Available Skills list). "
-            "Returns the skill's complete instruction content."
-        ),
-    )
-
-
-def _inject_skills(state: NekoGraphState, base_prompt: str) -> str:
-    """将 Skill 目录注入到系统提示词中。
-
-    将所有已加载 Skill 的名称和描述列表注入到基础提示词末尾，
-    让 LLM 通过语义理解自行判断哪些 Skill 与当前任务相关。
-
-    Args:
-        state: 当前图状态，包含 runtime（含 skill_registry）。
-        base_prompt: 基础系统提示词。
-
-    Returns:
-        注入 Skill 目录后的提示词。无 Skill 时返回原始提示词。
-    """
-    runtime = state.get("runtime")
-    if runtime is None:
-        return base_prompt
-    registry = getattr(runtime, "skill_registry", None)
-    if registry is None:
-        return base_prompt
-    all_skills = registry.all()
-    if not all_skills:
-        return base_prompt
-    return inject_skill_catalog_into_prompt(base_prompt, all_skills)
 
 
 def _last_ai_content(messages: list[Any]) -> str:

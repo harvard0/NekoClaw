@@ -41,7 +41,7 @@ class SkillRegistry:
         """初始化空注册表。"""
         self._skills: dict[str, SkillDef] = {}
 
-    def load(self, skills_dir: Path | None = None) -> int:
+    def load(self, skills_dir: Path | None = None, workspace: Path | None = None) -> int:
         """从目录加载所有 Skill 定义。
 
         扫描指定目录下的 SKILL.md 文件，解析并注册到内部字典中。
@@ -50,12 +50,13 @@ class SkillRegistry:
         Args:
             skills_dir: Skill 根目录路径。为 None 时使用默认目录
                         （项目根目录下的 .agents/skills/）。
+            workspace: 当前工作区路径，用于在工作区内查找 Skill 目录。
 
         Returns:
             成功加载的 Skill 数量。
         """
         if skills_dir is None:
-            skills_dir = _find_default_skills_dir()
+            skills_dir = _find_default_skills_dir(workspace)
         if skills_dir is None or not skills_dir.is_dir():
             return 0
 
@@ -87,14 +88,24 @@ class SkillRegistry:
         return list(self._skills.values())
 
 
-def _find_default_skills_dir() -> Path | None:
+def _find_default_skills_dir(workspace: Path | None = None) -> Path | None:
     """查找默认的 Skill 目录。
 
-    从当前工作目录向上查找包含 .agents/skills 的项目根目录。
+    优先从 workspace 路径查找，其次从当前工作目录向上查找。
+
+    Args:
+        workspace: 当前工作区路径，优先在此路径下查找。
 
     Returns:
         找到时返回 .agents/skills 目录路径，未找到时返回 None。
     """
+    # 优先从 workspace 查找
+    if workspace is not None:
+        candidate = workspace / _DEFAULT_SKILLS_DIR
+        if candidate.is_dir():
+            return candidate
+
+    # 其次从 cwd 向上查找
     cwd = Path.cwd()
     candidate = cwd / _DEFAULT_SKILLS_DIR
     if candidate.is_dir():

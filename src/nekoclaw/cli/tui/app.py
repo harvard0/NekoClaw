@@ -501,6 +501,7 @@ class NekoClawTuiApp(App[None]):
         self.todos = []
         self.failed_tool_count = 0
         self.tool_count = 0
+        self._last_final_answer = ""
         # 禁用输入框并更新状态
         self.query_one("#task-input", Input).disabled = True
         self.query_one("#status", Static).update("running")
@@ -1127,6 +1128,7 @@ class NekoClawTuiApp(App[None]):
         self.failed_tool_count = 0
         self.tool_count = 0
         self.approval_count = 0
+        self._last_final_answer = ""
         self._refresh_sidebar()
         self._mount_event_card(
             "New Session",

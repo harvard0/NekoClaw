@@ -276,7 +276,7 @@ LLM 遵循 Skill 指令执行任务（如需执行命令 → 委派 codeAgent �
 |---|---|---|
 | `SkillDef` | `skills/loader.py` | Skill 定义数据类（name / description / content / metadata） |
 | `SkillRegistry` | `skills/registry.py` | 加载、查询已注册的 Skill（load / get / all） |
-| `SkillLoadTool` | `graph/nodes.py` | planner 和 codeAgent 可调用的工具，按名称加载 Skill 完整指令 |
+| `SkillLoadTool` | `skills/injector.py` | planner 和 codeAgent 可调用的工具，按名称加载 Skill 完整指令 |
 | `inject_skill_catalog_into_prompt` | `skills/injector.py` | 将 Skill 目录注入系统提示词 |
 
 ### Skill 路由规则
@@ -738,7 +738,7 @@ NekoClaw/
 │  │  └─ stage4.py           # Context compression prompt
 │  ├─ skills/
 │  │  ├─ __init__.py         # 公共接口导出
-│  │  ├─ injector.py         # Prompt 注入（目录格式 / 完整指令格式）
+│  │  ├─ injector.py         # Prompt 注入 + SkillLoadTool 构建 + state 注入辅助
 │  │  ├─ loader.py           # Skill 发现与 SKILL.md 解析
 │  │  └─ registry.py         # SkillRegistry（load / get / all）
 │  └─ tools/

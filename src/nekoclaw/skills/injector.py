@@ -14,6 +14,8 @@
 """
 from __future__ import annotations
 
+from typing import Any
+
 from nekoclaw.skills.loader import SkillDef
 
 
@@ -116,3 +118,71 @@ def inject_skills_into_prompt(system_prompt: str, skills: list[SkillDef]) -> str
 
     skills_text = format_skills_for_prompt(skills)
     return f"{system_prompt}\n\n{skills_text}"
+
+
+def build_skill_load_tool(state: Any) -> Any:
+    """构建 Skill 加载工具。
+
+    创建一个 StructuredTool，让 LLM 能够按名称加载指定 Skill 的完整指令内容。
+    当 LLM 在 Skill 目录中发现与任务相关的 Skill 时，调用此工具获取完整内容。
+
+    Args:
+        state: NekoGraphState 字典，包含 runtime（含 skill_registry）。
+
+    Returns:
+        SkillLoadTool StructuredTool 实例。
+    """
+    from langchain_core.tools import StructuredTool
+
+    def _load_skill(name: str) -> dict[str, Any]:
+        runtime = state.get("runtime")
+        if runtime is None:
+            return {"ok": False, "error": "no runtime available"}
+        registry = getattr(runtime, "skill_registry", None)
+        if registry is None:
+            return {"ok": False, "error": "no skill registry available"}
+        skill = registry.get(name)
+        if skill is None:
+            available = [s.name for s in registry.all()]
+            return {"ok": False, "error": f"skill '{name}' not found", "available": available}
+        return {
+            "ok": True,
+            "name": skill.name,
+            "description": skill.description,
+            "content": skill.content,
+        }
+
+    return StructuredTool.from_function(
+        name="SkillLoadTool",
+        func=_load_skill,
+        description=(
+            "Load the full instructions for a named skill. "
+            "Args: name (the skill name from the Available Skills list). "
+            "Returns the skill's complete instruction content."
+        ),
+    )
+
+
+def inject_skills_into_state_prompt(state: Any, base_prompt: str) -> str:
+    """将 Skill 目录注入到系统提示词中。
+
+    从 state 中获取 SkillRegistry，将所有已加载 Skill 的名称和描述列表
+    注入到基础提示词末尾，让 LLM 通过语义理解自行判断哪些 Skill 相关。
+
+    Args:
+        state: NekoGraphState 字典，包含 runtime（含 skill_registry）。
+        base_prompt: 基础系统提示词。
+
+    Returns:
+        注入 Skill 目录后的提示词。无 Skill 时返回原始提示词。
+    """
+    runtime = state.get("runtime")
+    if runtime is None:
+        return base_prompt
+    registry = getattr(runtime, "skill_registry", None)
+    if registry is None:
+        return base_prompt
+    all_skills = registry.all()
+    if not all_skills:
+        return base_prompt
+    return inject_skill_catalog_into_prompt(base_prompt, all_skills)

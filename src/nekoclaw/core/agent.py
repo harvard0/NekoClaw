@@ -81,7 +81,7 @@ def create_runtime(
 
     # 初始化 Skill 注册表，从 .agents/skills/ 目录加载扩展 Skill
     skill_registry = SkillRegistry()
-    skill_registry.load()
+    skill_registry.load(workspace=selected)
 
     return RuntimeState(
         workspace=selected,

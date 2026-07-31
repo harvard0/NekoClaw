@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable
 from nekoclaw.core.approval import (
     ApprovalDecision,
     ApprovalRequest,
@@ -46,7 +46,7 @@ class RuntimeState:
     resume_from: Path | None = None  # 恢复源路径
     trace_mode: str = "on"  # 追踪模式（on | off）
     trace_id: str | None = None  # 追踪 ID（用于关联不同会话的追踪数据）
-    skill_registry: Optional[SkillRegistry] = None  # SkillRegistry 实例
+    skill_registry: SkillRegistry | None = None  # SkillRegistry 实例
 
     def __post_init__(self) -> None:
         """初始化后对枚举类字段进行规范化，确保值合法。"""

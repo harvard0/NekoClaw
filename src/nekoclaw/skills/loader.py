@@ -132,7 +132,7 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     """解析 YAML frontmatter 和 markdown 正文。
 
     手动解析 --- 包裹的 YAML frontmatter，无需 pyyaml 依赖。
-    支持简单的 key: value 格式（不支持复杂 YAML 结构）。
+    支持简单的 key: value 格式和 key: + 列表项格式。
 
     Args:
         text: 完整的 markdown 文件内容。
@@ -144,12 +144,15 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     Note:
         - frontmatter 必须以 --- 开头和结尾
         - 支持的格式：key: value、key: "quoted value"、key: 'quoted value'
-        - 多行值（以 | 或 > 开头）不支持，会保留原始字符串
-        - 空行分隔 frontmatter 和正文
+        - 支持列表格式：key: 后跟 - item 行
+        - body 使用原始 text 的对应位置，保留前导空白
     """
     stripped = text.lstrip()
     if not stripped.startswith("---"):
         return {}, text
+
+    # 计算 lstrip 偏移量，用于在原始 text 中定位 body
+    offset = len(text) - len(stripped)
 
     # 查找第二个 --- 作为 frontmatter 结束标记
     end_match = re.search(r"\n---\s*\n", stripped[3:])
@@ -160,16 +163,19 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
             return {}, text
 
     frontmatter_text = stripped[3 : 3 + end_match.start()]
-    body = stripped[3 + end_match.end():]
+    # 从原始 text 中提取 body，保留前导空白
+    body_start = offset + 3 + end_match.end()
+    body = text[body_start:]
 
     metadata = _parse_yaml_lines(frontmatter_text)
     return metadata, body
 
 
 def _parse_yaml_lines(text: str) -> dict[str, Any]:
-    """解析简单的 YAML key: value 行。
+    """解析简单的 YAML key: value 行和列表项。
 
-    仅支持单行标量值的 key: value 格式，不支持嵌套结构、列表或多行值。
+    支持单行标量值的 key: value 格式和 key: + 列表项格式。
+    不支持嵌套结构或多行值。
 
     Args:
         text: YAML 文本（不含 --- 分隔符）。
@@ -178,19 +184,40 @@ def _parse_yaml_lines(text: str) -> dict[str, Any]:
         解析后的字典。解析失败的行被跳过。
     """
     result: dict[str, Any] = {}
+    current_key: str | None = None
     for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        if ":" not in line:
+        # 列表项：- value
+        if stripped.startswith("- ") and current_key is not None:
+            item = stripped[2:].strip()
+            item = _unquote(item)
+            if not isinstance(result[current_key], list):
+                result[current_key] = []
+            result[current_key].append(item)
             continue
-        key, _, value = line.partition(":")
+        # key: value 行
+        if ":" not in stripped:
+            current_key = None
+            continue
+        key, _, value = stripped.partition(":")
         key = key.strip()
         if not key:
+            current_key = None
             continue
         value = value.strip()
-        # 去除引号
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
-            value = value[1:-1]
-        result[key] = value
+        current_key = key
+        if value:
+            result[key] = _unquote(value)
+        else:
+            # value 为空，可能是列表的前缀行（key: 后跟 - item 行）
+            result[key] = ""
     return result
+
+
+def _unquote(value: str) -> str:
+    """去除字符串两端的引号。"""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1]
+    return value

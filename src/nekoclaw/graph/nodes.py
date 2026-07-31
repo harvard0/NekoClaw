@@ -32,7 +32,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 from nekoclaw.agents.code_agent import run_code_agent
 from nekoclaw.agents.search_agent import run_search_agent
-from nekoclaw.skills.injector import inject_skill_catalog_into_prompt
+from nekoclaw.skills.injector import build_skill_load_tool, inject_skills_into_state_prompt
 from nekoclaw.graph.memory import (
     build_layered_memory,
     format_layered_memory_for_prompt,
@@ -284,10 +284,12 @@ def planner_node(state: NekoGraphState) -> dict[str, Any]:
 
     # 创建带工具的 LLM 模型
     model = create_model()
-    planner = model.bind_tools(_build_planner_tools(working_state, writer))
+    planner_tools = _build_planner_tools(working_state, writer)
+    planner = model.bind_tools(planner_tools)
+    planner_tools_dict = {tool.name: tool for tool in planner_tools}
 
     # 注入匹配的 Skill 指令到系统提示词
-    planner_prompt = _inject_skills(working_state, PLANNER_PROMPT)
+    planner_prompt = inject_skills_into_state_prompt(working_state, PLANNER_PROMPT)
 
     messages: list[Any] = [
         SystemMessage(content=planner_prompt),
@@ -318,7 +320,7 @@ def planner_node(state: NekoGraphState) -> dict[str, Any]:
             break
         # 执行所有工具调用
         for call in tool_calls:
-            tool_message = _execute_planner_tool(working_state, writer, call)
+            tool_message = _execute_planner_tool(working_state, writer, call, planner_tools_dict)
             produced_messages.append(tool_message)
             messages.append(tool_message)
     else:
@@ -399,7 +401,9 @@ def verifier_node(state: NekoGraphState) -> dict[str, Any]:
 
     # 创建带只读工具的 LLM 模型
     model = create_model()
-    verifier = model.bind_tools(build_read_only_tools(state["runtime"]))
+    read_only_tools = build_read_only_tools(state["runtime"])
+    verifier = model.bind_tools(read_only_tools)
+    read_only_tools_dict = {tool.name: tool for tool in read_only_tools}
     messages: list[Any] = [
         SystemMessage(content=VERIFIER_PROMPT),
         HumanMessage(content=_verifier_input(state, memory)),
@@ -419,7 +423,7 @@ def verifier_node(state: NekoGraphState) -> dict[str, Any]:
         # 执行所有只读工具调用
         for call in tool_calls:
             writer({"type": "tool_call", "node": "verifier", "name": call.get("name"), "args": call.get("args", {})})
-            tool_message = _execute_read_only_tool(state, call)
+            tool_message = _execute_read_only_tool(state, call, read_only_tools_dict)
             event = _tool_result_event(tool_message, node="verifier")
             tool_events.append(event)
             writer(event)
@@ -830,7 +834,7 @@ def _build_planner_tools(state: NekoGraphState, writer) -> list[StructuredTool]:
             func=lambda instruction: _call_code_agent_tool(state, writer, instruction),
             description="Delegate implementation work to codeAgent. Args: instruction.",
         ),
-        _build_skill_load_tool(state),
+        build_skill_load_tool(state),
     ]
 
 
@@ -957,13 +961,19 @@ def _call_code_agent_tool(state: NekoGraphState, writer, instruction: str) -> di
     return {"ok": True, "summary": result.get("summary", ""), "todos": state.get("todos", [])}
 
 
-def _execute_planner_tool(state: NekoGraphState, writer, call: dict[str, Any]) -> ToolMessage:
+def _execute_planner_tool(
+    state: NekoGraphState,
+    writer: Any,
+    call: dict[str, Any],
+    tools_dict: dict[str, Any] | None = None,
+) -> ToolMessage:
     """执行规划器工具调用。
 
     Args:
         state: 当前图状态。
         writer: 流式写入器。
         call: 工具调用字典，包含 name、args、id。
+        tools_dict: 预构建的工具映射表。为 None 时动态构建（向后兼容）。
 
     Returns:
         工具执行结果消息。
@@ -971,9 +981,10 @@ def _execute_planner_tool(state: NekoGraphState, writer, call: dict[str, Any]) -
     name = call.get("name", "")
     args = call.get("args") or {}
     writer({"type": "tool_call", "node": "planner", "name": name, "args": args})
-    # 构建工具映射表
-    tools = {tool.name: tool for tool in _build_planner_tools(state, writer)}
-    tool = tools.get(name)
+    # 使用预构建的工具映射表
+    if tools_dict is None:
+        tools_dict = {tool.name: tool for tool in _build_planner_tools(state, writer)}
+    tool = tools_dict.get(name)
     if tool is None:
         result = {"ok": False, "error": f"unknown tool: {name}"}
     else:
@@ -991,21 +1002,27 @@ def _execute_planner_tool(state: NekoGraphState, writer, call: dict[str, Any]) -
     return tool_message
 
 
-def _execute_read_only_tool(state: NekoGraphState, call: dict[str, Any]) -> ToolMessage:
+def _execute_read_only_tool(
+    state: NekoGraphState,
+    call: dict[str, Any],
+    tools_dict: dict[str, Any] | None = None,
+) -> ToolMessage:
     """执行只读工具调用。
 
     Args:
         state: 当前图状态。
         call: 工具调用字典，包含 name、args、id。
+        tools_dict: 预构建的工具映射表。为 None 时动态构建（向后兼容）。
 
     Returns:
         工具执行结果消息。
     """
     name = call.get("name", "")
     args = call.get("args") or {}
-    # 构建只读工具映射表
-    tools = {tool.name: tool for tool in build_read_only_tools(state["runtime"])}
-    tool = tools.get(name)
+    # 使用预构建的工具映射表建
+    if tools_dict is None:
+        tools_dict = {tool.name: tool for tool in build_read_only_tools(state["runtime"])}
+    tool = tools_dict.get(name)
     if tool is None:
         result = {"ok": False, "error": f"unknown tool: {name}"}
     else:
@@ -1592,73 +1609,6 @@ def _is_aemeath_task(task: str) -> bool:
     """
     lowered = task.lower()
     return "爱弥斯" in task or "aemeath" in lowered or "wuthering waves" in lowered or "鸣潮" in task
-
-
-def _build_skill_load_tool(state: NekoGraphState) -> StructuredTool:
-    """构建 Skill 加载工具。
-
-    创建一个工具，让 LLM 能够按名称加载指定 Skill 的完整指令内容。
-    当 LLM 在 Skill 目录中发现与任务相关的 Skill 时，调用此工具获取完整内容。
-
-    Args:
-        state: 当前图状态，包含 runtime（含 skill_registry）。
-
-    Returns:
-        SkillLoadTool 实例。
-    """
-    def _load_skill(name: str) -> dict[str, Any]:
-        runtime = state.get("runtime")
-        if runtime is None:
-            return {"ok": False, "error": "no runtime available"}
-        registry = getattr(runtime, "skill_registry", None)
-        if registry is None:
-            return {"ok": False, "error": "no skill registry available"}
-        skill = registry.get(name)
-        if skill is None:
-            available = [s.name for s in registry.all()]
-            return {"ok": False, "error": f"skill '{name}' not found", "available": available}
-        return {
-            "ok": True,
-            "name": skill.name,
-            "description": skill.description,
-            "content": skill.content,
-        }
-
-    return StructuredTool.from_function(
-        name="SkillLoadTool",
-        func=_load_skill,
-        description=(
-            "Load the full instructions for a named skill. "
-            "Args: name (the skill name from the Available Skills list). "
-            "Returns the skill's complete instruction content."
-        ),
-    )
-
-
-def _inject_skills(state: NekoGraphState, base_prompt: str) -> str:
-    """将 Skill 目录注入到系统提示词中。
-
-    将所有已加载 Skill 的名称和描述列表注入到基础提示词末尾，
-    让 LLM 通过语义理解自行判断哪些 Skill 与当前任务相关。
-    这是 Claude Code 风格的 Skill 注入策略。
-
-    Args:
-        state: 当前图状态，包含 runtime（含 skill_registry）。
-        base_prompt: 基础系统提示词。
-
-    Returns:
-        注入 Skill 目录后的提示词。无 Skill 时返回原始提示词。
-    """
-    runtime = state.get("runtime")
-    if runtime is None:
-        return base_prompt
-    registry = getattr(runtime, "skill_registry", None)
-    if registry is None:
-        return base_prompt
-    all_skills = registry.all()
-    if not all_skills:
-        return base_prompt
-    return inject_skill_catalog_into_prompt(base_prompt, all_skills)
 
 
 def _get_writer():

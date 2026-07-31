@@ -100,6 +100,7 @@ class NekoGraphState(TypedDict, total=False):
     todos: list[TodoItem]               # 待办事项列表，驱动任务进度
     acceptance_criteria: list[str]      # 验收标准，用于最终判定是否通过
     final_answer: str                   # 任务完成后返回给用户的最终回答
+    result_summary: str                 # 精简结果摘要（状态 + 核心结果），用于 TUI 状态栏
 
     # ── 运行时 & 消息历史 ─────────────────────────────────────
     runtime: RuntimeState               # 底层运行时上下文
