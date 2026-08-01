@@ -29,6 +29,8 @@ from langgraph.graph import add_messages
 
 from nekoclaw.core.checkpoint import CheckpointManager, load_resume_inputs, normalize_checkpoint_mode
 from nekoclaw.core.paths import default_workspace
+from nekoclaw.mcp.client import MCPManager
+from nekoclaw.mcp.config import load_mcp_config
 from nekoclaw.skills.registry import SkillRegistry
 from nekoclaw.core.session import (
     append_assistant_turn,
@@ -83,6 +85,12 @@ def create_runtime(
     skill_registry = SkillRegistry()
     skill_registry.load(workspace=selected)
 
+    # 初始化 MCP 客户端管理器，从 .agents/mcp.json 加载配置
+    mcp_configs = load_mcp_config(Path(".agents/mcp.json"))
+    mcp_manager = MCPManager.from_config(mcp_configs)
+    if mcp_configs:
+        mcp_manager.start()
+
     return RuntimeState(
         workspace=selected,
         approval_mode=approval_mode,
@@ -95,6 +103,7 @@ def create_runtime(
         resume_from=resume_from,
         trace_mode=normalize_trace_mode(trace_mode or os.getenv("TRACE_MODE", "on")),
         skill_registry=skill_registry,
+        mcp_manager=mcp_manager,
     )
 
 
@@ -389,42 +398,47 @@ def _stream_complex_workflow(
 
     # ── 流式执行工作流 ──
     try:
-        for mode, event in workflow.stream(inputs, stream_mode=["updates", "custom"]):
-            if mode == "custom":
-                trace.record_custom_event(event)
-                # 工具执行失败或需要审批时保存检查点
-                if _custom_event_needs_checkpoint(event):
+        try:
+            for mode, event in workflow.stream(inputs, stream_mode=["updates", "custom"]):
+                if mode == "custom":
+                    trace.record_custom_event(event)
+                    # 工具执行失败或需要审批时保存检查点
+                    if _custom_event_needs_checkpoint(event):
+                        saved = manager.save(current_state, status="running", latest_node=latest_node, event={"mode": mode, "payload": event})
+                        if saved:
+                            trace.record_custom_event(saved)
+                    yield {"type": "custom_event", "event": event}
+                else:
+                    latest_node = _latest_graph_node(event) or latest_node
+                    _merge_graph_update(current_state, event)
+                    trace.record_graph_update(event)
                     saved = manager.save(current_state, status="running", latest_node=latest_node, event={"mode": mode, "payload": event})
                     if saved:
                         trace.record_custom_event(saved)
-                yield {"type": "custom_event", "event": event}
-            else:
-                latest_node = _latest_graph_node(event) or latest_node
-                _merge_graph_update(current_state, event)
-                trace.record_graph_update(event)
-                saved = manager.save(current_state, status="running", latest_node=latest_node, event={"mode": mode, "payload": event})
-                if saved:
-                    trace.record_custom_event(saved)
-                yield {"type": "graph_event", "event": event}
-    except KeyboardInterrupt:
-        # 用户中断：保存中断状态检查点
-        saved = manager.save(current_state, status="interrupted", latest_node=latest_node)
+                    yield {"type": "graph_event", "event": event}
+        except KeyboardInterrupt:
+            # 用户中断：保存中断状态检查点
+            saved = manager.save(current_state, status="interrupted", latest_node=latest_node)
+            if saved:
+                trace.record_custom_event(saved)
+                yield {"type": "custom_event", "event": saved}
+            trace_event = trace.end(status="interrupted", latest_node=latest_node, final_state=current_state)
+            if trace_event:
+                yield {"type": "custom_event", "event": trace_event}
+            return
+
+        # ── 正常结束 ──
+        saved = manager.save(current_state, status="finished", latest_node=latest_node)
         if saved:
             trace.record_custom_event(saved)
             yield {"type": "custom_event", "event": saved}
-        trace_event = trace.end(status="interrupted", latest_node=latest_node, final_state=current_state)
+        trace_event = trace.end(status="finished", latest_node=latest_node, final_state=current_state)
         if trace_event:
             yield {"type": "custom_event", "event": trace_event}
-        return
-
-    # ── 正常结束 ──
-    saved = manager.save(current_state, status="finished", latest_node=latest_node)
-    if saved:
-        trace.record_custom_event(saved)
-        yield {"type": "custom_event", "event": saved}
-    trace_event = trace.end(status="finished", latest_node=latest_node, final_state=current_state)
-    if trace_event:
-        yield {"type": "custom_event", "event": trace_event}
+    finally:
+        # 确保 MCP 服务器进程在工作流结束后被清理
+        if state.mcp_manager is not None:
+            state.mcp_manager.shutdown()
 
 
 def _env_int(name: str, default: int) -> int:
