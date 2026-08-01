@@ -86,7 +86,12 @@ class MCPManager:
             self.shutdown()
             return
 
-        self._running = True
+        # Only mark as running if at least one server connected
+        if self._servers:
+            self._running = True
+        else:
+            logger.warning("no MCP servers started successfully")
+            self.shutdown()
 
     def shutdown(self) -> None:
         """Close all sessions and stop the event loop."""

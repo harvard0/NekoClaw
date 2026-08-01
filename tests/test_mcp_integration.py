@@ -5,7 +5,6 @@ Skips if npx is not available.
 """
 from __future__ import annotations
 
-import shutil
 import pytest
 from pathlib import Path
 
