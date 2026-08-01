@@ -27,6 +27,7 @@ from nekoclaw.graph.memory import build_layered_memory, format_layered_memory_fo
 from nekoclaw.graph.state import NekoGraphState
 from nekoclaw.prompts.stage3 import CODE_AGENT_PROMPT
 from nekoclaw.skills.injector import build_skill_load_tool, inject_skills_into_state_prompt
+from nekoclaw.mcp.tools import build_mcp_tools
 from nekoclaw.providers.openai_provider import create_model
 from nekoclaw.tools import build_tools
 from nekoclaw.tools.todo_tool import persist_todos, update_todo
@@ -79,8 +80,9 @@ def run_code_agent(
     model = create_model()
     # 预构建所有工具（绑定到模型 + 用于执行），避免每次调用重复构建
     skill_tool = build_skill_load_tool(state)
-    code_agent = model.bind_tools(build_tools(runtime) + [_build_todo_update_tool(todos), skill_tool])
-    tools_dict: dict[str, Any] = {tool.name: tool for tool in build_tools(runtime)}
+    mcp_tools = build_mcp_tools(runtime.mcp_manager) if runtime.mcp_manager else []
+    code_agent = model.bind_tools(build_tools(runtime) + mcp_tools + [_build_todo_update_tool(todos), skill_tool])
+    tools_dict: dict[str, Any] = {tool.name: tool for tool in build_tools(runtime) + mcp_tools}
     tools_dict["SkillLoadTool"] = skill_tool
 
     writer(
@@ -95,6 +97,14 @@ def run_code_agent(
 
     # 注入匹配的 Skill 指令到系统提示词
     code_agent_prompt = inject_skills_into_state_prompt(state, CODE_AGENT_PROMPT)
+
+    # 追加 MCP 工具目录到系统提示词
+    if mcp_tools:
+        mcp_catalog = "\n\n## Available MCP Tools\n"
+        for tool in mcp_tools:
+            first_line = tool.description.split("\n")[0]
+            mcp_catalog += f"- **{tool.name}**: {first_line}\n"
+        code_agent_prompt = code_agent_prompt + mcp_catalog
 
     messages = [
         SystemMessage(content=code_agent_prompt),
