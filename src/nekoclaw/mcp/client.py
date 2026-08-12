@@ -2,14 +2,30 @@
 
 Manages MCP server subprocess lifecycles and async sessions.
 Provides sync wrappers for tool listing and calling.
+
+Standard lifecycle:
+    1. MCPManager.from_config(configs) — create
+    2. manager.start() — start background event loop, connect all servers
+    3. manager.list_all_tools() / manager.call_tool() — use (sync)
+    4. manager.shutdown() — disconnect all servers, stop event loop
+
+Each server connection uses the standard MCP async context manager pattern:
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            ...
+
+The context managers are kept alive for the duration of the manager's
+lifetime, and closed in reverse order during shutdown.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import threading
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, AsyncGenerator
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -29,27 +45,32 @@ class MCPToolDef:
 
 
 @dataclass
-class MCPServerHandle:
-    """Internal handle for a running MCP server."""
+class _ServerConnection:
+    """An active connection to a single MCP server.
+
+    Holds the async generator that manages the stdio_client + ClientSession
+    lifecycle. Call .aclose() to disconnect.
+    """
     config: MCPServerConfig
-    session: ClientSession | None = None
-    tools: list[MCPToolDef] = field(default_factory=list)
-    _context: Any = None  # async context manager stack
+    session: ClientSession
+    tools: list[MCPToolDef]
+    _generator: AsyncGenerator  # the asynccontextmanager generator
 
 
 class MCPManager:
     """Manages multiple MCP server connections.
 
-    Lifecycle:
-        1. MCPManager.from_config(configs) — create
-        2. manager.start() — start all servers, discover tools
-        3. manager.list_all_tools() / manager.call_tool() — use
-        4. manager.shutdown() — cleanup
+    Usage:
+        manager = MCPManager.from_config(configs)
+        manager.start()
+        tools = manager.list_all_tools()
+        result = manager.call_tool("server", "tool", {"arg": "value"})
+        manager.shutdown()
     """
 
     def __init__(self, configs: list[MCPServerConfig]) -> None:
         self._configs = configs
-        self._servers: dict[str, MCPServerHandle] = {}
+        self._connections: dict[str, _ServerConnection] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._running = False
@@ -68,17 +89,14 @@ class MCPManager:
 
     def start(self) -> None:
         """Start all MCP servers and discover their tools."""
-        if self._running:
-            return
-        if not self._configs:
+        if self._running or not self._configs:
             return
 
         self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._thread.start()
 
-        # Run the async startup in the background loop
-        future = asyncio.run_coroutine_threadsafe(self._start_all(), self._loop)
+        future = asyncio.run_coroutine_threadsafe(self._connect_all(), self._loop)
         try:
             future.result(timeout=30)
         except Exception:
@@ -86,17 +104,16 @@ class MCPManager:
             self.shutdown()
             return
 
-        # Only mark as running if at least one server connected
-        if self._servers:
+        if self._connections:
             self._running = True
         else:
             logger.warning("no MCP servers started successfully")
             self.shutdown()
 
     def shutdown(self) -> None:
-        """Close all sessions and stop the event loop."""
+        """Disconnect all servers and stop the event loop."""
         if self._loop is not None and self._loop.is_running():
-            future = asyncio.run_coroutine_threadsafe(self._shutdown_all(), self._loop)
+            future = asyncio.run_coroutine_threadsafe(self._disconnect_all(), self._loop)
             try:
                 future.result(timeout=10)
             except Exception:
@@ -105,7 +122,7 @@ class MCPManager:
             if self._thread is not None:
                 self._thread.join(timeout=5)
         self._running = False
-        self._servers.clear()
+        self._connections.clear()
         self._loop = None
         self._thread = None
 
@@ -113,20 +130,20 @@ class MCPManager:
         """Return all discovered tools from all connected servers."""
         if not self._running:
             return []
-        tools = []
-        for handle in self._servers.values():
-            tools.extend(handle.tools)
+        tools: list[MCPToolDef] = []
+        for conn in self._connections.values():
+            tools.extend(conn.tools)
         return tools
 
     def call_tool(self, server_name: str, tool_name: str, arguments: dict[str, Any]) -> Any:
         """Call a tool on a specific server. Returns the result content."""
         if not self._running or self._loop is None:
             return {"ok": False, "error": "MCPManager is not running"}
-        handle = self._servers.get(server_name)
-        if handle is None or handle.session is None:
+        conn = self._connections.get(server_name)
+        if conn is None:
             return {"ok": False, "error": f"server {server_name!r} not connected"}
         future = asyncio.run_coroutine_threadsafe(
-            self._call_tool(handle, tool_name, arguments),
+            self._call_tool(conn, tool_name, arguments),
             self._loop,
         )
         try:
@@ -136,71 +153,67 @@ class MCPManager:
 
     # --- internal async methods ---
 
-    def _run_loop(self) -> None:
-        if self._loop is not None:
-            self._loop.run_forever()
-
-    async def _start_all(self) -> None:
+    async def _connect_all(self) -> None:
+        """Connect to all configured MCP servers."""
         for config in self._configs:
             try:
-                await self._start_server(config)
+                await self._connect_server(config)
             except Exception:
-                logger.exception("failed to start mcp server %r", config.name)
+                logger.exception("failed to connect mcp server %r", config.name)
 
-    async def _start_server(self, config: MCPServerConfig) -> None:
+    async def _connect_server(self, config: MCPServerConfig) -> None:
+        """Connect to a single MCP server using the standard async context manager pattern."""
         params = StdioServerParameters(
             command=config.command,
             args=config.args,
             env=config.env or None,
         )
-        # stdio_client is an async context manager
-        # We need to enter it and keep it alive
-        cm = stdio_client(params)
-        read_stream, write_stream = await cm.__aenter__()
-        session = ClientSession(read_stream, write_stream)
-        await session.__aenter__()
-        await session.initialize()
 
-        # Discover tools
-        tools_result = await session.list_tools()
-        tools = []
-        for t in tools_result.tools:
-            tools.append(MCPToolDef(
-                server_name=config.name,
-                name=t.name,
-                description=t.description or "",
-                input_schema=t.input_schema if isinstance(t.input_schema, dict) else {},
-            ))
+        # Enter the stdio_client context manager (starts subprocess)
+        gen = self._server_lifecycle(params, config).__aiter__()
+        session, tools = await gen.__anext__()  # enters context, yields value
 
-        handle = MCPServerHandle(
+        self._connections[config.name] = _ServerConnection(
             config=config,
             session=session,
             tools=tools,
-            _context=cm,
+            _generator=gen,
         )
-        self._servers[config.name] = handle
-        logger.info("mcp server %r started with %d tools", config.name, len(tools))
+        logger.info("mcp server %r connected with %d tools", config.name, len(tools))
 
-    async def _shutdown_all(self) -> None:
-        for name, handle in self._servers.items():
-            # Session must be closed before context (transport) to allow
-            # graceful disconnect notification before subprocess is killed.
-            try:
-                if handle.session is not None:
-                    await handle.session.__aexit__(None, None, None)
-            except Exception:
-                logger.debug("error closing mcp server session %r", name)
-            try:
-                if handle._context is not None:
-                    await handle._context.__aexit__(None, None, None)
-            except Exception:
-                logger.debug("error closing mcp server context %r", name)
+    @staticmethod
+    async def _server_lifecycle(
+        params: StdioServerParameters,
+        config: MCPServerConfig,
+    ) -> AsyncGenerator[tuple[ClientSession, list[MCPToolDef]], None]:
+        """Standard MCP server lifecycle: connect, discover tools, yield, cleanup."""
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                tools_result = await session.list_tools()
+                tools = [
+                    MCPToolDef(
+                        server_name=config.name,
+                        name=t.name,
+                        description=t.description or "",
+                        input_schema=t.input_schema if isinstance(t.input_schema, dict) else {},
+                    )
+                    for t in tools_result.tools
+                ]
+                yield session, tools
 
-    async def _call_tool(self, handle: MCPServerHandle, tool_name: str, arguments: dict[str, Any]) -> Any:
-        if handle.session is None:
-            return {"ok": False, "error": "session not available"}
-        result = await handle.session.call_tool(tool_name, arguments=arguments)
-        # Extract content from MCP result
+    async def _disconnect_all(self) -> None:
+        """Disconnect all servers in reverse order."""
+        for name, conn in reversed(list(self._connections.items())):
+            try:
+                await conn._generator.aclose()
+            except Exception:
+                logger.debug("error disconnecting mcp server %r", name)
+
+    @staticmethod
+    async def _call_tool(conn: _ServerConnection, tool_name: str, arguments: dict[str, Any]) -> Any:
+        """Call a tool on a connected server."""
+        result = await conn.session.call_tool(tool_name, arguments=arguments)
         contents = []
         for item in result.content:
             if hasattr(item, "text"):
