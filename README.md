@@ -18,7 +18,7 @@
 
 ## NekoClaw 是什么
 
-NekoClaw 是一个 **CodeAgent 系统**，基于 LangGraph 构建，通过结构化的多 Agent 协作完成编程任务。它集成了任务规划、资料检索、代码生成、自动验证和上下文压缩等能力，支持从外部配置文件动态加载 Skill（技能）扩展 Agent 能力，支持持久化的多轮会话、断点恢复和链路观测，旨在构建能自主执行复杂编码任务的 Agent 系统。
+NekoClaw 是一个 **CodeAgent 系统**，基于 LangGraph 构建，通过结构化的多 Agent 协作完成编程任务。它集成了任务规划、资料检索、代码生成、自动验证和上下文压缩等能力，支持从外部配置文件动态加载 Skill（技能）扩展 Agent 能力，支持通过 MCP（Model Context Protocol）连接外部工具服务，支持持久化的多轮会话、断点恢复和链路观测，旨在构建能自主执行复杂编码任务的 Agent 系统。
 
 ## 快速开始
 
@@ -70,15 +70,16 @@ uv run nekoclaw tui "帮我创建一个简易的贪吃蛇游戏代码，并执�
 一次完整任务的链路：
 
 ```text
-CLI 创建 workspace + 加载 Skill（.agents/skills/）
+CLI 创建 workspace + 加载 Skill（.agents/skills/）+ 初始化 MCP（.agents/mcp.json）
   → LangGraph 节点推进任务
-  → planner 制定 TODO、加载 Skill 指令、分派子 Agent
+  → planner 制定 TODO、加载 Skill 指令、注入 MCP 工具目录、分派子 Agent
   → searchAgent 查资料
-  → codeAgent 写文件和跑命令
+  → codeAgent 写文件和跑命令（可调用 MCP tools）
   → context_monitor 监控 token
   → context_compressor 压缩上下文
   → verifier 验收
   → final 输出总结
+  → 关闭 MCP 服务器子进程
   → checkpoint 在旁边持续记录可恢复状态
 ```
 
@@ -102,7 +103,7 @@ flowchart TD
         Planner --> Todo["TODO.md<br/>计划 / todo / 验收标准 / 验证命令"]
         Planner --> Skill["SkillLoadTool<br/>.agents/skills/"]
         Planner --> Search["searchAgent<br/>WebSearchTool"]
-        Planner --> Code["codeAgent<br/>文件工具 + BashTool + Notepad + Skill"]
+        Planner --> Code["codeAgent<br/>文件工具 + BashTool + Notepad + Skill + MCP"]
     end
 
     Search --> Sources["research_notes / sources"]
@@ -116,6 +117,15 @@ flowchart TD
     end
 
     Code --> Bash
+
+    subgraph mcp ["MCP 外部工具"]
+        direction TB
+        MCPManager["MCPManager"] --> MCPConfig[".agents/mcp.json"]
+        MCPManager --> MCPServers["MCP Server 子进程<br/>stdio 传输"]
+        MCPManager --> MCPTools["MCP Tools<br/>{server}__{tool}"]
+    end
+
+    Code -.toolcall.-> MCPTools
 
     Planner --> Monitor["context_monitor"]
     Monitor -->|token ≥ 阈值| Compressor["context_compressor"]
@@ -209,9 +219,9 @@ sequenceDiagram
 | 节点 / Agent | 使用工具 | 职责 |
 |---|---|---|
 | `intent_router` | 无 | 区分寒暄和任务，决定走轻量回复还是完整工作流 |
-| `planner` | `TodoWriteTool` / `CallSearchAgentTool` / `CallCodeAgentTool` / `SkillLoadTool` | 制定计划，加载 Skill 指令，通过 toolcall 分派专家 Agent |
+| `planner` | `TodoWriteTool` / `CallSearchAgentTool` / `CallCodeAgentTool` / `SkillLoadTool` / MCP 工具目录注入 | 制定计划，加载 Skill 指令，注入 MCP 工具目录到提示词，通过 toolcall 分派专家 Agent |
 | `searchAgent` | `WebSearchTool` | Tavily 搜索资料，返回研究摘要和 sources |
-| `codeAgent` | `FileReadTool` / `FileWriteTool` / `FileEditTool` / `GrepTool` / `BashTool` / `TodoUpdateTool` / `NotepadAppendTool` / `SkillLoadTool` | 写文件、运行检查、更新 todo、写长期笔记、加载 Skill 指令 |
+| `codeAgent` | `FileReadTool` / `FileWriteTool` / `FileEditTool` / `GrepTool` / `BashTool` / `TodoUpdateTool` / `NotepadAppendTool` / `SkillLoadTool` / MCP tools | 写文件、运行检查、更新 todo、写长期笔记、加载 Skill 指令、调用 MCP 外部工具 |
 | `context_monitor` | 无 | 估算当前上下文 token，决定是否触发压缩 |
 | `context_compressor` | 模型压缩 prompt / 分层记忆 | 删除旧 messages，生成可恢复的压缩上下文 |
 | `verifier` | `FileReadTool` / `GrepTool` / `BashTool` / `WebSearchTool` | 模型验收节点，只读检查，不修改文件 |
@@ -234,6 +244,7 @@ sequenceDiagram
 | `GrepTool` | 搜索 workspace 内文本内容 | 用结构化方式定位内容 |
 | `BashTool` | 执行开发命令 | fresh shell、超时、长输出落盘、后台任务、安全拦截 |
 | `SkillLoadTool` | 加载 Skill 完整指令 | planner / codeAgent 按名称从 SkillRegistry 获取 Skill 内容 |
+| MCP tools | 外部 MCP 服务器暴露的工具 | 通过 `.agents/mcp.json` 配置动态加载，命名格式 `{server}__{tool}` |
 
 ## Skill 系统
 
@@ -254,21 +265,59 @@ description: Guidance for distinctive, intentional visual design when building U
 Approach this as the design lead at a small studio...
 ```
 
-### 工作流程
+### 配置文件查找规则
+
+`SkillRegistry.load()` 查找 `.agents/skills/` 目录时，按以下三层顺序查找，返回第一个存在的目录：
 
 ```text
-启动时: create_runtime() → SkillRegistry.load() 扫描 .agents/skills/
-          ↓
-注入时: 所有 Skill 的 name + description 作为目录注入 planner / codeAgent 的系统提示词
-          ↓
-        "## Available Skills
-         - **frontend-design**: Guidance for visual design when building UI
-         - **find-skills**: Helps users discover and install agent skills"
-          ↓
-LLM 语义判断哪些 Skill 与当前任务相关 → 调用 SkillLoadTool(name) 获取完整内容
-          ↓
-LLM 遵循 Skill 指令执行任务（如需执行命令 → 委派 codeAgent 的 BashTool）
+优先级 1: workspace / .agents/skills/
+           ↓ 不存在
+优先级 2: cwd / .agents/skills/
+           ↓ 不存在
+优先级 3: 沿 cwd 向上逐级查找 parent / .agents/skills/
+           ↓ 不存在
+返回 None（不加载任何 Skill）
 ```
+
+| 层级 | 路径 | 说明 |
+|---|---|---|
+| 1 | `{workspace}/.agents/skills/` | 当前任务 workspace 内的 Skill 目录 |
+| 2 | `{cwd}/.agents/skills/` | 当前工作目录下的 Skill 目录 |
+| 3 | `{cwd 的各级父目录}/.agents/skills/` | 沿工作目录向上查找，找到的第一个匹配 |
+
+> [!NOTE]
+> workspace 是会话级概念，路径形如 `<project_root>/.nekoclaw/workspaces/workspace-YYYYMMDD-HHMMSS-xxxxxx`。当 workspace 为 None 时（未指定），直接跳到第 2 层。
+
+### 注入机制
+
+Skill 采用**两阶段注入**：先注入目录，再按需加载内容。
+
+```text
+阶段 1 — 目录注入（启动时）:
+  create_runtime()
+    → SkillRegistry.load() 扫描 .agents/skills/ 下所有 SKILL.md
+    → 解析每个 Skill 的 name + description
+    → inject_skill_catalog_into_prompt() 将目录注入 planner 和 codeAgent 的系统提示词
+
+  注入到提示词的内容:
+    "## Available Skills
+     - **frontend-design**: Guidance for visual design when building UI
+     - **find-skills**: Helps users discover and install agent skills"
+
+阶段 2 — 按需加载（运行时）:
+  LLM 分析任务 → 语义判断哪些 Skill 相关
+    → 调用 SkillLoadTool(name="frontend-design")
+      → SkillRegistry.get(name) 返回完整 SKILL.md 内容
+      → 内容注入当前上下文
+    → LLM 遵循 Skill 指令执行任务
+```
+
+注入对象：
+
+| 节点 | 注入内容 | 注入位置 |
+|---|---|---|
+| `planner` | Skill 目录（name + description） | 系统提示词 |
+| `codeAgent` | Skill 目录（name + description） | 系统提示词 |
 
 ### 核心组件
 
@@ -291,9 +340,9 @@ planner 加载 Skill 后，根据指令内容决定委派方向：
 
 NekoClaw 支持连接外部 MCP（Model Context Protocol）服务器，让 codeAgent 获得额外的工具能力，如数据库查询、文件系统访问、API 集成等。
 
-### 配置
+### 配置文件格式
 
-在项目根目录创建 `.agents/mcp.json`：
+在 `.agents/mcp.json` 中定义 MCP Server：
 
 ```json
 {
@@ -311,13 +360,101 @@ NekoClaw 支持连接外部 MCP（Model Context Protocol）服务器，让 codeA
 }
 ```
 
-### 工作原理
+每个 Server 配置项：
 
-1. 启动时读取 `.agents/mcp.json`，将每个 MCP Server 作为子进程启动
-2. 发现所有 Server 暴露的 tools 并转换为 LangChain 工具
-3. codeAgent 可以像调用内置工具（FileReadTool、BashTool 等）一样调用 MCP tools
-4. MCP tools 命名格式为 `{server}__{tool}`（如 `filesystem__read_file`）
-5. 任务完成或 TUI 退出时关闭 Server 子进程
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `command` | 是 | 启动 Server 的命令（如 `npx`、`uvx`、`python`） |
+| `args` | 否 | 命令参数列表 |
+| `env` | 否 | 传递给 Server 进程的环境变量 |
+
+### 配置文件查找规则
+
+`find_mcp_config_path()` 查找 `.agents/mcp.json` 时，按以下三层顺序查找，返回第一个存在的文件：
+
+```text
+优先级 1: workspace / .agents/mcp.json
+           ↓ 不存在
+优先级 2: cwd / .agents/mcp.json
+           ↓ 不存在
+优先级 3: 沿 cwd 向上逐级查找 parent / .agents/mcp.json
+           ↓ 不存在
+返回 None（不初始化 MCP）
+```
+
+| 层级 | 路径 | 说明 |
+|---|---|---|
+| 1 | `{workspace}/.agents/mcp.json` | 当前任务 workspace 内的 MCP 配置 |
+| 2 | `{cwd}/.agents/mcp.json` | 当前工作目录下的 MCP 配置 |
+| 3 | `{cwd 的各级父目录}/.agents/mcp.json` | 沿工作目录向上查找，找到的第一个匹配 |
+
+> [!NOTE]
+> 查找规则与 Skill 系统完全一致：workspace → cwd → 向上查找。区别在于 Skill 查找的是 `.agents/skills/` 目录，MCP 查找的是 `.agents/mcp.json` 文件。
+
+### 注入机制
+
+MCP 采用**两层注入**：目录注入提示词 + 工具注入 codeAgent。
+
+```text
+阶段 1 — 连接与发现（启动时）:
+  create_runtime()
+    → find_mcp_config_path() 按三层规则查找 .agents/mcp.json
+    → MCPManager.from_config(config_path) 解析配置
+    → MCPManager.start() 逐个启动 MCP Server 子进程（stdio 传输）
+    → list_all_tools() 遍历所有 Server 暴露的 tools
+    → build_mcp_tools() 将 MCP tool 转换为 LangChain StructuredTool
+      命名格式: {server}__{tool}（如 filesystem__read_file）
+
+阶段 2 — 注入（workflow 开始时）:
+  注入到 planner 的系统提示词（工具目录）:
+    "## Available MCP Tools
+     - **filesystem__read_file**: Read a file from the filesystem
+     - **sqlite__query**: Execute a SQL query"
+
+  注入到 codeAgent 的可用工具列表（可调用的 StructuredTool）:
+    codeAgent 的 tools 列表 += MCP tools
+    → codeAgent 可像调用 FileReadTool、BashTool 一样调用 MCP tools
+
+阶段 3 — 调用（运行时）:
+  LLM 决定调用 MCP tool
+    → toolcall({ name: "filesystem__read_file", args: { path: "/data.txt" } })
+    → MCPManager.call_tool("filesystem", "read_file", args)
+    → MCP Server 执行 → 返回结果给 codeAgent
+
+阶段 4 — 清理（结束时）:
+  workflow 结束 / TUI 退出
+    → MCPManager.shutdown() 关闭所有 Server 子进程
+```
+
+注入对象：
+
+| 节点 | 注入内容 | 注入位置 |
+|---|---|---|
+| `planner` | MCP 工具目录（name + description） | 系统提示词（让 planner 知道有哪些 MCP 工具可用） |
+| `codeAgent` | MCP 工具目录 + StructuredTool 对象 | 系统提示词 + 工具列表（codeAgent 可直接 toolcall 调用） |
+
+### 核心组件
+
+| 组件 | 文件 | 职责 |
+|---|---|---|
+| `MCPManager` | `mcp/client.py` | 管理 MCP Server 子进程生命周期和异步会话 |
+| `find_mcp_config_path` | `mcp/config.py` | 按三层规则查找 `.agents/mcp.json` |
+| `load_mcp_config` | `mcp/config.py` | 解析配置文件，返回 `dict[str, MCPServerConfig]` |
+| `MCPServerConfig` | `mcp/config.py` | 单个 MCP Server 配置数据类（command / args / env） |
+| `build_mcp_tools` | `mcp/tools.py` | 将 MCP Server 暴露的 tools 转换为 LangChain StructuredTool |
+
+### MCP 与 Skill 注入机制对比
+
+| 维度 | Skill | MCP |
+|---|---|---|
+| 配置来源 | `.agents/skills/<name>/SKILL.md` | `.agents/mcp.json` |
+| 查找规则 | workspace → cwd → 向上查找目录 | workspace → cwd → 向上查找文件 |
+| 加载时机 | 启动时扫描目录，按需加载内容 | 启动时连接所有 Server，一次性发现 tools |
+| 注入方式（planner） | 目录注入提示词（name + description） | 目录注入提示词（name + description） |
+| 注入方式（codeAgent） | 目录注入提示词 + SkillLoadTool 工具 | 目录注入提示词 + MCP StructuredTool 列表 |
+| 执行方式 | LLM 调用 `SkillLoadTool(name)` 获取完整指令，遵循指令执行 | LLM 直接 toolcall 调用 MCP 工具，Server 执行并返回结果 |
+| 作用对象 | planner / codeAgent 的行为指令扩展 | codeAgent 的工具能力扩展 |
+| 生命周期 | 跟随 RuntimeState（内存中的 SkillDef） | 独立子进程，workflow 结束后关闭 |
 
 ### 传输协议
 
@@ -491,12 +628,12 @@ uv run nekoclaw --workspace .nekoclaw/workspaces/demo "帮我查阅鸣潮爱弥�
 
 典型链路：
 
-1. CLI 创建 workspace 和 `RuntimeState`，加载 `.agents/skills/` 下的 Skill 定义
-2. `planner` 生成计划：搜索资料、创建 HTML、加入来源链接、运行检查；如有相关 Skill，通过 `SkillLoadTool` 加载指令
+1. CLI 创建 workspace 和 `RuntimeState`，加载 `.agents/skills/` 下的 Skill 定义，初始化 MCP 客户端（`.agents/mcp.json`）
+2. `planner` 生成计划：搜索资料、创建 HTML、加入来源链接、运行检查；如有相关 Skill，通过 `SkillLoadTool` 加载指令；MCP 工具目录注入提示词
 3. `planner` 通过 `CallSearchAgentTool` 把研究任务交给 `searchAgent`
 4. `searchAgent` 调用 `WebSearchTool`，从 Tavily 返回摘要和来源链接
 5. `planner` 收到 research notes 和 sources 后，通过 `CallCodeAgentTool` 把实现任务交给 `codeAgent`
-6. `codeAgent` 调用 `TodoUpdateTool` 标记进度，调用 `FileWriteTool` 写出 HTML，并用 `BashTool` 做检查
+6. `codeAgent` 调用 `TodoUpdateTool` 标记进度，调用 `FileWriteTool` 写出 HTML，并用 `BashTool` 做检查；如有 MCP 配置，可调用 MCP tools 访问外部服务
 7. `codeAgent` 可调用 `NotepadAppendTool` 把重要发现写入 `NOTEPAD.md`
 8. 各节点生成 `Memory Snapshot`，分层注入 prompt 并在终端展示
 9. `context_monitor` 估算 token；达到阈值时进入 `context_compressor` 压缩消息窗口
@@ -506,6 +643,7 @@ uv run nekoclaw --workspace .nekoclaw/workspaces/demo "帮我查阅鸣潮爱弥�
 13. 运行期间 checkpoint 持续刷新；中断后可用 `--resume <workspace>` 恢复
 14. Trace 旁路记录完整链路，结束时 CLI 展示 `Trace Summary`
 15. verifier 通过后进入 `final`，通过 LLM 生成自然语言结果总结，输出完成状态、产出物和关键细节
+16. workflow 结束后关闭 MCP 服务器子进程
 
 ## Workspace 生命周期
 
@@ -777,6 +915,11 @@ NekoClaw/
 │  │  ├─ injector.py         # Prompt 注入 + SkillLoadTool 构建 + state 注入辅助
 │  │  ├─ loader.py           # Skill 发现与 SKILL.md 解析
 │  │  └─ registry.py         # SkillRegistry（load / get / all）
+│  ├─ mcp/
+│  │  ├─ __init__.py         # 公共接口导出
+│  │  ├─ client.py           # MCPManager：服务器连接管理与生命周期
+│  │  ├─ config.py           # .agents/mcp.json 配置解析
+│  │  └─ tools.py            # MCP 工具到 LangChain StructuredTool 转换
 │  └─ tools/
 │     ├─ bash_tool.py        # 命令执行
 │     ├─ file_tools.py       # Read / Write / Edit
@@ -815,4 +958,4 @@ NekoClaw/
 uv run pytest -q
 ```
 
-测试覆盖工具（tools）、图节点（graph）、Skill 模块（skills）、CLI/TUI、checkpoint、session 和 trace。Skill 模块测试覆盖 frontmatter 解析、文件加载、目录扫描、注册表查询、prompt 注入和边界情况。
+测试覆盖工具（tools）、图节点（graph）、Skill 模块（skills）、MCP 模块（mcp）、CLI/TUI、checkpoint、session 和 trace。Skill 模块测试覆盖 frontmatter 解析、文件加载、目录扫描、注册表查询、prompt 注入和边界情况。MCP 模块测试覆盖配置解析、工具转换、Manager 生命周期和集成测试。
