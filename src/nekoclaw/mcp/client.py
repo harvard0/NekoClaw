@@ -21,6 +21,7 @@ lifetime, and closed in reverse order during shutdown.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import logging
 import threading
 from contextlib import asynccontextmanager
@@ -60,6 +61,10 @@ class _ServerConnection:
 class MCPManager:
     """Manages multiple MCP server connections.
 
+    Not thread-safe: call start/shutdown/list_all_tools/call_tool from
+    the same thread. The internal async operations run on a dedicated
+    background event loop thread, but the public API is not locked.
+
     Usage:
         manager = MCPManager.from_config(configs)
         manager.start()
@@ -74,6 +79,7 @@ class MCPManager:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._running = False
+        self._cached_tools: list | None = None  # cached StructuredTool list
 
     @classmethod
     def from_config(cls, configs: list[MCPServerConfig]) -> MCPManager:
@@ -106,6 +112,7 @@ class MCPManager:
 
         if self._connections:
             self._running = True
+            atexit.register(self.shutdown)
         else:
             logger.warning("no MCP servers started successfully")
             self.shutdown()
@@ -118,7 +125,10 @@ class MCPManager:
                 future.result(timeout=10)
             except Exception:
                 logger.exception("error during MCP shutdown")
-            self._loop.call_soon_threadsafe(self._loop.stop)
+            try:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+            except RuntimeError:
+                pass  # loop already stopped
             if self._thread is not None:
                 self._thread.join(timeout=5)
         self._running = False

@@ -29,3 +29,11 @@ def test_manager_list_all_tools_empty_when_not_started() -> None:
         MCPServerConfig(name="test", command="echo"),
     ])
     assert manager.list_all_tools() == []
+
+
+def test_manager_double_shutdown_is_idempotent() -> None:
+    manager = MCPManager.from_config([])
+    manager.start()
+    manager.shutdown()
+    manager.shutdown()  # should not raise
+    assert manager.is_running is False
