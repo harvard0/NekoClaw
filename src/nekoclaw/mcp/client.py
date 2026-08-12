@@ -169,7 +169,7 @@ class MCPManager:
                 server_name=config.name,
                 name=t.name,
                 description=t.description or "",
-                input_schema=t.inputSchema if isinstance(t.inputSchema, dict) else {},
+                input_schema=t.input_schema if isinstance(t.input_schema, dict) else {},
             ))
 
         handle = MCPServerHandle(
@@ -184,12 +184,15 @@ class MCPManager:
     async def _shutdown_all(self) -> None:
         for name, handle in self._servers.items():
             try:
-                if handle.session is not None:
-                    await handle.session.__aexit__(None, None, None)
                 if handle._context is not None:
                     await handle._context.__aexit__(None, None, None)
             except Exception:
-                logger.exception("error closing mcp server %r", name)
+                logger.debug("error closing mcp server context %r", name)
+            try:
+                if handle.session is not None:
+                    await handle.session.__aexit__(None, None, None)
+            except Exception:
+                logger.debug("error closing mcp server session %r", name)
 
     async def _call_tool(self, handle: MCPServerHandle, tool_name: str, arguments: dict[str, Any]) -> Any:
         if handle.session is None:
