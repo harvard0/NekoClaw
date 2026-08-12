@@ -6,8 +6,9 @@ __pycache__/
 .agent-sync/
 .agent-sync-store/
 .agents/
+.claude/
 
-docs/
+my_docs/
 logs/
 my_minimind/
 resume/
