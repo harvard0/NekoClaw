@@ -183,16 +183,18 @@ class MCPManager:
 
     async def _shutdown_all(self) -> None:
         for name, handle in self._servers.items():
-            try:
-                if handle._context is not None:
-                    await handle._context.__aexit__(None, None, None)
-            except Exception:
-                logger.debug("error closing mcp server context %r", name)
+            # Session must be closed before context (transport) to allow
+            # graceful disconnect notification before subprocess is killed.
             try:
                 if handle.session is not None:
                     await handle.session.__aexit__(None, None, None)
             except Exception:
                 logger.debug("error closing mcp server session %r", name)
+            try:
+                if handle._context is not None:
+                    await handle._context.__aexit__(None, None, None)
+            except Exception:
+                logger.debug("error closing mcp server context %r", name)
 
     async def _call_tool(self, handle: MCPServerHandle, tool_name: str, arguments: dict[str, Any]) -> Any:
         if handle.session is None:

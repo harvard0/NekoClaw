@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from nekoclaw.mcp.client import MCPManager, MCPServerHandle
+from nekoclaw.mcp.client import MCPManager
 from nekoclaw.mcp.config import MCPServerConfig
 
 
