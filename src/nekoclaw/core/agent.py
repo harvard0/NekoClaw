@@ -30,7 +30,7 @@ from langgraph.graph import add_messages
 from nekoclaw.core.checkpoint import CheckpointManager, load_resume_inputs, normalize_checkpoint_mode
 from nekoclaw.core.paths import default_workspace
 from nekoclaw.mcp.client import MCPManager
-from nekoclaw.mcp.config import load_mcp_config
+from nekoclaw.mcp.config import find_mcp_config_path, load_mcp_config
 from nekoclaw.skills.registry import SkillRegistry
 from nekoclaw.core.session import (
     append_assistant_turn,
@@ -86,7 +86,9 @@ def create_runtime(
     skill_registry.load(workspace=selected)
 
     # 初始化 MCP 客户端管理器，从 .agents/mcp.json 加载配置
-    mcp_configs = load_mcp_config(Path(".agents/mcp.json"))
+    # 路径解析与 Skill 一致：workspace → cwd → 向上查找
+    mcp_config_path = find_mcp_config_path(workspace=selected)
+    mcp_configs = load_mcp_config(mcp_config_path) if mcp_config_path else []
     mcp_manager = MCPManager.from_config(mcp_configs)
     if mcp_configs:
         mcp_manager.start()

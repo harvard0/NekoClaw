@@ -12,6 +12,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_MCP_CONFIG = Path(".agents/mcp.json")
+
 
 @dataclass
 class MCPServerConfig:
@@ -67,3 +69,37 @@ def load_mcp_config(path: Path) -> list[MCPServerConfig]:
         ))
 
     return configs
+
+
+def find_mcp_config_path(workspace: Path | None = None) -> Path | None:
+    """Find the MCP config file path.
+
+    Resolution order (same as Skill system):
+    1. workspace / .agents/mcp.json
+    2. cwd / .agents/mcp.json
+    3. Walk up cwd parents looking for .agents/mcp.json
+
+    Args:
+        workspace: Current workspace path, checked first.
+
+    Returns:
+        Path to mcp.json if found, None otherwise.
+    """
+    # Priority 1: workspace
+    if workspace is not None:
+        candidate = workspace / _DEFAULT_MCP_CONFIG
+        if candidate.is_file():
+            return candidate
+
+    # Priority 2: cwd, then walk up
+    cwd = Path.cwd()
+    candidate = cwd / _DEFAULT_MCP_CONFIG
+    if candidate.is_file():
+        return candidate
+
+    for parent in cwd.parents:
+        candidate = parent / _DEFAULT_MCP_CONFIG
+        if candidate.is_file():
+            return candidate
+
+    return None

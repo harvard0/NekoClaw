@@ -32,6 +32,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 from nekoclaw.agents.code_agent import run_code_agent
 from nekoclaw.agents.search_agent import run_search_agent
+from nekoclaw.mcp.tools import build_mcp_tools
 from nekoclaw.skills.injector import build_skill_load_tool, inject_skills_into_state_prompt
 from nekoclaw.graph.memory import (
     build_layered_memory,
@@ -290,6 +291,18 @@ def planner_node(state: NekoGraphState) -> dict[str, Any]:
 
     # 注入匹配的 Skill 指令到系统提示词
     planner_prompt = inject_skills_into_state_prompt(working_state, PLANNER_PROMPT)
+
+    # 注入 MCP 工具目录，让 planner 知道有哪些外部工具可用
+    runtime = working_state.get("runtime")
+    if runtime and runtime.mcp_manager:
+        mcp_tools = build_mcp_tools(runtime.mcp_manager)
+        if mcp_tools:
+            mcp_catalog = "\n\n## Available MCP Tools\n"
+            mcp_catalog += "These external tools are available to codeAgent via MCP:\n"
+            for tool in mcp_tools:
+                first_line = tool.description.split("\n")[0]
+                mcp_catalog += f"- **{tool.name}**: {first_line}\n"
+            planner_prompt = planner_prompt + mcp_catalog
 
     messages: list[Any] = [
         SystemMessage(content=planner_prompt),
