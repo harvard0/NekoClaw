@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from nekoclaw.mcp.config import MCPServerConfig, load_mcp_config
+from nekoclaw.mcp.config import MCPServerConfig, find_mcp_config_path, load_mcp_config
 
 
 def test_load_valid_config(tmp_path: Path) -> None:
@@ -77,3 +77,24 @@ def test_server_config_defaults() -> None:
     cfg = MCPServerConfig(name="test", command="echo")
     assert cfg.args == []
     assert cfg.env == {}
+
+
+def test_find_mcp_config_in_workspace(tmp_path: Path) -> None:
+    config_dir = tmp_path / ".agents"
+    config_dir.mkdir()
+    config_file = config_dir / "mcp.json"
+    config_file.write_text('{"mcpServers": {}}', encoding="utf-8")
+
+    result = find_mcp_config_path(workspace=tmp_path)
+
+    assert result is not None
+    assert result == config_file
+
+
+def test_find_mcp_config_returns_none_when_no_workspace(tmp_path: Path, monkeypatch) -> None:
+    # Use a tmpdir with no .agents/mcp.json in any parent
+    isolated = tmp_path / "isolated"
+    isolated.mkdir()
+    monkeypatch.chdir(isolated)
+    result = find_mcp_config_path()
+    assert result is None
