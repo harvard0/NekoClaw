@@ -55,6 +55,7 @@ def create_runtime(
     checkpoint_mode: str | None = None,
     resume_from: Path | None = None,
     trace_mode: str | None = None,
+    skip_mcp: bool = False,
 ) -> RuntimeState:
     """创建 Agent 运行时状态对象。
 
@@ -71,6 +72,7 @@ def create_runtime(
         checkpoint_mode: 检查点模式（如 "light"、"strict"），为 None 时从环境变量读取。
         resume_from: 从检查点恢复的路径，为 None 表示全新运行。
         trace_mode: 追踪模式（"on" 或 "off"），为 None 时从环境变量读取。
+        skip_mcp: 为 True 时跳过 MCP 客户端初始化（用于测试加速）。
 
     Returns:
         初始化完成的 RuntimeState 实例，包含所有运行时配置。
@@ -87,11 +89,13 @@ def create_runtime(
 
     # 初始化 MCP 客户端管理器，从 .agents/mcp.json 加载配置
     # 路径解析与 Skill 一致：workspace → cwd → 向上查找
-    mcp_config_path = find_mcp_config_path(workspace=selected)
-    mcp_configs = load_mcp_config(mcp_config_path) if mcp_config_path else []
-    mcp_manager = MCPManager.from_config(mcp_configs)
-    if mcp_configs:
-        mcp_manager.start()
+    mcp_manager: MCPManager | None = None
+    if not skip_mcp:
+        mcp_config_path = find_mcp_config_path(workspace=selected)
+        mcp_configs = load_mcp_config(mcp_config_path) if mcp_config_path else []
+        mcp_manager = MCPManager.from_config(mcp_configs)
+        if mcp_configs:
+            mcp_manager.start()
 
     return RuntimeState(
         workspace=selected,
@@ -118,6 +122,7 @@ def stream_agent_events(
     approval_handler=None,
     checkpoint_mode: str | None = None,
     resume_workspace: Path | None = None,
+    skip_mcp: bool = False,
     trace_mode: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     """以事件流方式执行 Agent 工作流（纯工作流模式，不管理会话）。
@@ -169,6 +174,7 @@ def stream_agent_events(
         checkpoint_mode=checkpoint_mode,
         resume_workspace=resume_workspace,
         trace_mode=trace_mode,
+        skip_mcp=skip_mcp,
     )
 
 
@@ -183,6 +189,7 @@ def stream_session_events(
     checkpoint_mode: str | None = None,
     resume_workspace: Path | None = None,
     trace_mode: str | None = None,
+    skip_mcp: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """以事件流方式执行带会话管理的 Agent 工作流。
 
@@ -261,6 +268,7 @@ def stream_session_events(
         session=session,
         turn=turn,
         session_context=session_context,
+        skip_mcp=skip_mcp,
     )
     # 收集最终回复并记录到会话中
     final_answer = ""
@@ -317,6 +325,7 @@ def _stream_complex_workflow(
     session: dict[str, Any] | None = None,
     turn: int | None = None,
     session_context: str = "",
+    skip_mcp: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """内部函数：流式执行复杂 Agent 工作流。
 
@@ -351,6 +360,7 @@ def _stream_complex_workflow(
         checkpoint_mode=checkpoint_mode,
         resume_from=resume_path,
         trace_mode=trace_mode,
+        skip_mcp=skip_mcp,
     )
     workflow = build_complex_workflow()
 
