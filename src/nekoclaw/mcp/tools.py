@@ -17,8 +17,11 @@ from nekoclaw.mcp.client import MCPManager, MCPToolDef
 def build_mcp_tools(manager: MCPManager) -> list[StructuredTool]:
     """Build LangChain StructuredTools from all connected MCP servers.
 
+    Results are cached on the manager — repeated calls return the same
+    list without rebuilding StructuredTool objects.
+
     Args:
-        manager: An started MCPManager instance.
+        manager: A started MCPManager instance.
 
     Returns:
         List of StructuredTool objects, one per MCP tool.
@@ -27,10 +30,31 @@ def build_mcp_tools(manager: MCPManager) -> list[StructuredTool]:
     if not manager.is_running:
         return []
 
-    tools: list[StructuredTool] = []
-    for tool_def in manager.list_all_tools():
-        tools.append(_build_single_tool(manager, tool_def))
+    # Return cached tools if available
+    if manager._cached_tools is not None:
+        return manager._cached_tools
+
+    tools = [_build_single_tool(manager, tool_def) for tool_def in manager.list_all_tools()]
+    manager._cached_tools = tools
     return tools
+
+
+def build_mcp_catalog(mcp_tools: list[StructuredTool]) -> str:
+    """Build a human-readable catalog of MCP tools for prompt injection.
+
+    Args:
+        mcp_tools: List of MCP StructuredTool objects.
+
+    Returns:
+        Formatted markdown string, or empty string if no tools.
+    """
+    if not mcp_tools:
+        return ""
+    lines = ["\n\n## Available MCP Tools"]
+    for tool in mcp_tools:
+        first_line = tool.description.split("\n")[0]
+        lines.append(f"- **{tool.name}**: {first_line}")
+    return "\n".join(lines)
 
 
 def _build_single_tool(manager: MCPManager, tool_def: MCPToolDef) -> StructuredTool:

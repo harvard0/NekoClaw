@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Callable
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -27,9 +28,11 @@ from nekoclaw.graph.memory import build_layered_memory, format_layered_memory_fo
 from nekoclaw.graph.state import NekoGraphState
 from nekoclaw.prompts.stage3 import CODE_AGENT_PROMPT
 from nekoclaw.skills.injector import build_skill_load_tool, inject_skills_into_state_prompt
-from nekoclaw.mcp.tools import build_mcp_tools
+from nekoclaw.mcp.tools import build_mcp_catalog, build_mcp_tools
 from nekoclaw.providers.openai_provider import create_model
 from nekoclaw.tools import build_tools
+
+logger = logging.getLogger(__name__)
 from nekoclaw.tools.todo_tool import persist_todos, update_todo
 
 
@@ -82,7 +85,13 @@ def run_code_agent(
     skill_tool = build_skill_load_tool(state)
     mcp_tools = build_mcp_tools(runtime.mcp_manager) if runtime.mcp_manager else []
     code_agent = model.bind_tools(build_tools(runtime) + mcp_tools + [_build_todo_update_tool(todos), skill_tool])
-    tools_dict: dict[str, Any] = {tool.name: tool for tool in build_tools(runtime) + mcp_tools}
+    # Build tools_dict with conflict detection
+    all_tools = build_tools(runtime) + mcp_tools
+    tools_dict: dict[str, Any] = {}
+    for tool in all_tools:
+        if tool.name in tools_dict:
+            logger.warning("tool name conflict: %r already registered, overwriting", tool.name)
+        tools_dict[tool.name] = tool
     tools_dict["SkillLoadTool"] = skill_tool
 
     writer(
@@ -99,11 +108,8 @@ def run_code_agent(
     code_agent_prompt = inject_skills_into_state_prompt(state, CODE_AGENT_PROMPT)
 
     # 追加 MCP 工具目录到系统提示词
-    if mcp_tools:
-        mcp_catalog = "\n\n## Available MCP Tools\n"
-        for tool in mcp_tools:
-            first_line = tool.description.split("\n")[0]
-            mcp_catalog += f"- **{tool.name}**: {first_line}\n"
+    mcp_catalog = build_mcp_catalog(mcp_tools)
+    if mcp_catalog:
         code_agent_prompt = code_agent_prompt + mcp_catalog
 
     messages = [
