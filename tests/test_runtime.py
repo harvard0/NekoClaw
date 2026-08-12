@@ -18,8 +18,8 @@ def test_new_task_workspace_is_unique(tmp_path: Path) -> None:
 def test_create_runtime_uses_fresh_default_workspace(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr("nekoclaw.core.paths.find_project_root", lambda start=None: tmp_path)
 
-    first = create_runtime()
-    second = create_runtime()
+    first = create_runtime(skip_mcp=True)
+    second = create_runtime(skip_mcp=True)
 
     assert first.workspace != second.workspace
     assert first.workspace.exists()
@@ -29,7 +29,7 @@ def test_create_runtime_uses_fresh_default_workspace(monkeypatch, tmp_path: Path
 def test_create_runtime_respects_explicit_workspace(tmp_path: Path) -> None:
     explicit = tmp_path / "my-workspace"
 
-    runtime = create_runtime(explicit)
+    runtime = create_runtime(explicit, skip_mcp=True)
 
     assert runtime.workspace == explicit
     assert explicit.exists()
@@ -38,7 +38,7 @@ def test_create_runtime_respects_explicit_workspace(tmp_path: Path) -> None:
 def test_create_runtime_sets_approval_configuration(tmp_path: Path) -> None:
     handler = lambda request: True
 
-    runtime = create_runtime(tmp_path / "workspace", approval_mode="deny", approval_handler=handler)
+    runtime = create_runtime(tmp_path / "workspace", approval_mode="deny", approval_handler=handler, skip_mcp=True)
 
     assert runtime.approval_mode == "deny"
     assert runtime.approval_handler is handler
@@ -51,7 +51,7 @@ def test_create_runtime_reads_bash_harness_env(monkeypatch, tmp_path: Path) -> N
     monkeypatch.setenv("BASH_MAX_OUTPUT_CHARS", "1234")
     monkeypatch.setenv("BASH_ENV_FILE", str(env_file))
 
-    runtime = create_runtime(tmp_path / "workspace")
+    runtime = create_runtime(tmp_path / "workspace", skip_mcp=True)
 
     assert runtime.bash_default_timeout_seconds == 45
     assert runtime.bash_max_timeout_seconds == 300
@@ -62,7 +62,7 @@ def test_create_runtime_reads_bash_harness_env(monkeypatch, tmp_path: Path) -> N
 def test_create_runtime_sets_checkpoint_configuration(tmp_path: Path) -> None:
     resume = tmp_path / "workspace"
 
-    runtime = create_runtime(resume, checkpoint_mode="strict", resume_from=resume)
+    runtime = create_runtime(resume, checkpoint_mode="strict", resume_from=resume, skip_mcp=True)
 
     assert runtime.checkpoint_mode == "strict"
     assert runtime.resume_from == resume
@@ -71,13 +71,13 @@ def test_create_runtime_sets_checkpoint_configuration(tmp_path: Path) -> None:
 def test_create_runtime_reads_checkpoint_env(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("CHECKPOINT_MODE", "deny-this-invalid-mode")
 
-    runtime = create_runtime(tmp_path / "workspace", checkpoint_mode=None)
+    runtime = create_runtime(tmp_path / "workspace", checkpoint_mode=None, skip_mcp=True)
 
     assert runtime.checkpoint_mode == "light"
 
 
 def test_create_runtime_sets_trace_configuration(tmp_path: Path) -> None:
-    runtime = create_runtime(tmp_path / "workspace", trace_mode="off")
+    runtime = create_runtime(tmp_path / "workspace", trace_mode="off", skip_mcp=True)
 
     assert runtime.trace_mode == "off"
 
@@ -85,7 +85,7 @@ def test_create_runtime_sets_trace_configuration(tmp_path: Path) -> None:
 def test_create_runtime_reads_trace_env(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("TRACE_MODE", "off")
 
-    runtime = create_runtime(tmp_path / "workspace", trace_mode=None)
+    runtime = create_runtime(tmp_path / "workspace", trace_mode=None, skip_mcp=True)
 
     assert runtime.trace_mode == "off"
 
@@ -110,7 +110,7 @@ def test_stream_agent_events_routes_model_chat_without_workspace(monkeypatch, tm
     monkeypatch.setattr("nekoclaw.core.agent.build_entry_workflow", lambda: FakeEntryWorkflow())
     monkeypatch.setattr("nekoclaw.core.agent.build_complex_workflow", fail_complex_workflow)
 
-    events = list(stream_agent_events("你好", workspace=tmp_path, approval_mode="deny"))
+    events = list(stream_agent_events("你好", workspace=tmp_path, approval_mode="deny", skip_mcp=True))
 
     assert [event["event"]["type"] for event in events if event.get("type") == "custom_event"] == ["intent_decision", "chat_response"]
     assert not (tmp_path / ".nekoclaw").exists()
@@ -133,7 +133,7 @@ def test_stream_agent_events_routes_model_workflow_to_complex_graph(monkeypatch,
     monkeypatch.setattr("nekoclaw.core.agent.build_entry_workflow", lambda: FakeEntryWorkflow())
     monkeypatch.setattr("nekoclaw.core.agent.build_complex_workflow", lambda: FakeWorkflow())
 
-    events = list(stream_agent_events("帮我创建一个 HTML 页面", workspace=tmp_path, checkpoint_mode="off", trace_mode="off", approval_mode="deny"))
+    events = list(stream_agent_events("帮我创建一个 HTML 页面", workspace=tmp_path, checkpoint_mode="off", trace_mode="off", approval_mode="deny", skip_mcp=True))
 
     assert events[0]["event"]["type"] == "intent_decision"
     assert any(event.get("type") == "workspace" for event in events)
@@ -337,7 +337,7 @@ def test_stream_agent_events_resume_skips_entry_router(monkeypatch, tmp_path: Pa
     monkeypatch.setattr("nekoclaw.core.agent.build_entry_workflow", fail_entry_workflow)
     monkeypatch.setattr("nekoclaw.core.agent.build_complex_workflow", lambda: FakeWorkflow())
 
-    events = list(stream_agent_events(workspace=tmp_path, resume_workspace=tmp_path, checkpoint_mode="off", trace_mode="off", approval_mode="deny"))
+    events = list(stream_agent_events(workspace=tmp_path, resume_workspace=tmp_path, checkpoint_mode="off", trace_mode="off", approval_mode="deny", skip_mcp=True))
 
     assert any(event.get("type") == "custom_event" and event["event"].get("type") == "checkpoint_resumed" for event in events)
 
@@ -360,7 +360,7 @@ def test_stream_session_events_chat_writes_session_without_harness(monkeypatch, 
     monkeypatch.setattr("nekoclaw.core.agent.build_entry_workflow", lambda: FakeEntryWorkflow())
     monkeypatch.setattr("nekoclaw.core.agent.build_complex_workflow", fail_complex_workflow)
 
-    events = list(stream_session_events("你好", session_workspace=tmp_path, checkpoint_mode="light", trace_mode="on", approval_mode="deny"))
+    events = list(stream_session_events("你好", session_workspace=tmp_path, checkpoint_mode="light", trace_mode="on", approval_mode="deny", skip_mcp=True))
 
     custom_types = [event["event"]["type"] for event in events if event.get("type") == "custom_event"]
     assert "session_started" in custom_types

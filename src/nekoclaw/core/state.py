@@ -11,6 +11,7 @@ from nekoclaw.core.approval import (
 from nekoclaw.core.checkpoint import normalize_checkpoint_mode
 from nekoclaw.core.trace import normalize_trace_mode
 
+from nekoclaw.mcp.client import MCPManager
 from nekoclaw.skills import SkillRegistry
 
 
@@ -47,6 +48,7 @@ class RuntimeState:
     trace_mode: str = "on"  # 追踪模式（on | off）
     trace_id: str | None = None  # 追踪 ID（用于关联不同会话的追踪数据）
     skill_registry: SkillRegistry | None = None  # SkillRegistry 实例
+    mcp_manager: MCPManager | None = None  # MCP 客户端管理器
 
     def __post_init__(self) -> None:
         """初始化后对枚举类字段进行规范化，确保值合法。"""

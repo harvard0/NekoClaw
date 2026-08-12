@@ -287,6 +287,42 @@ planner 加载 Skill 后，根据指令内容决定委派方向：
 - Skill 指令为信息收集 → 委派 `CallSearchAgentTool`
 - Skill 指令为文件创建/编辑 → 委派 `CallCodeAgentTool`
 
+## MCP Client
+
+NekoClaw 支持连接外部 MCP（Model Context Protocol）服务器，让 codeAgent 获得额外的工具能力，如数据库查询、文件系统访问、API 集成等。
+
+### 配置
+
+在项目根目录创建 `.agents/mcp.json`：
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"],
+      "env": {}
+    },
+    "sqlite": {
+      "command": "uvx",
+      "args": ["mcp-server-sqlite", "--db-path", "./data.db"]
+    }
+  }
+}
+```
+
+### 工作原理
+
+1. 启动时读取 `.agents/mcp.json`，将每个 MCP Server 作为子进程启动
+2. 发现所有 Server 暴露的 tools 并转换为 LangChain 工具
+3. codeAgent 可以像调用内置工具（FileReadTool、BashTool 等）一样调用 MCP tools
+4. MCP tools 命名格式为 `{server}__{tool}`（如 `filesystem__read_file`）
+5. 任务完成或 TUI 退出时关闭 Server 子进程
+
+### 传输协议
+
+当前仅支持 **stdio** 传输（Server 作为本地子进程运行）。
+
 ## Context Engineering
 
 ### 自动压缩
